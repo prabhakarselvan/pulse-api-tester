@@ -261,6 +261,24 @@ function RequestOptions() {
         />
         Keep-alive
       </label>
+      <label
+        className="no-drag ml-auto flex items-center gap-1.5"
+        title="Request timeout — the whole request, including redirects, is bounded by this."
+      >
+        Timeout
+        <input
+          type="number"
+          min={1}
+          max={600}
+          value={Math.round((request.timeoutMs || 30000) / 1000)}
+          onChange={(e) => {
+            const secs = Math.max(1, Math.min(600, Number(e.target.value) || 30));
+            patch({ timeoutMs: secs * 1000 });
+          }}
+          className="no-drag w-14 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-right text-xs text-slate-700 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-200"
+        />
+        s
+      </label>
     </div>
   );
 }
