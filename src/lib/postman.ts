@@ -203,6 +203,9 @@ function mapBody(body: any): Body {
 
 function mapRequest(pReq: any): HttpRequest {
   const req = defaultRequest();
+  // Postman's default is "inherit auth from parent" — a request only overrides
+  // when it carries its own `auth` block.
+  req.auth = { ...req.auth, kind: "inherit" };
   if (typeof pReq === "string") {
     req.url = pReq;
     return req;
@@ -213,7 +216,7 @@ function mapRequest(pReq: any): HttpRequest {
   req.queryParams = query;
   req.headers = mapHeaders(pReq.header);
   req.body = mapBody(pReq.body);
-  req.auth = mapAuth(pReq.auth);
+  if (pReq.auth) req.auth = mapAuth(pReq.auth);
   return req;
 }
 
@@ -233,13 +236,15 @@ function mapItems(items: any[]): CollectionItem[] {
   for (const it of items) {
     if (!it) continue;
     if (Array.isArray(it.item)) {
-      // Folder
-      out.push({
+      // Folder (carries its own auth only when Postman set one).
+      const folder: CollectionItem = {
         id: uid(),
         name: String(it.name ?? "Folder"),
         kind: "folder",
         children: mapItems(it.item),
-      });
+      };
+      if (it.auth) folder.auth = mapAuth(it.auth);
+      out.push(folder);
     } else if (it.request) {
       const request = mapRequest(it.request);
       request.preRequestScript = scriptFromEvents(it.event, "prerequest");
@@ -292,13 +297,16 @@ function mapEnvironment(obj: any): SavedEnvironment {
 
 function mapCollection(obj: any): Collection {
   const items = mapItems(obj.item);
-  return {
+  const col: Collection = {
     id: "",
     name: String(obj.info?.name ?? obj.name ?? "Imported collection"),
     items,
     createdAt: 0,
     updatedAt: 0,
   };
+  // Collection-level auth (so requests set to inherit resolve to it).
+  if (obj.auth) col.auth = mapAuth(obj.auth);
+  return col;
 }
 
 /** Parse one Postman export file's JSON text. Throws on invalid JSON. */

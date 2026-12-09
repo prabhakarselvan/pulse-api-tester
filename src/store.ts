@@ -15,6 +15,7 @@ import type { StreamEvent } from "./lib/api";
 import { defaultRequest } from "./lib/samples";
 import { parsePostman } from "./lib/postman";
 import { parseOpenApi } from "./lib/openapi";
+import { resolveRequestAuth } from "./lib/authResolve";
 import { runScript, type LogLine, type TestResult } from "./lib/scripting";
 
 export type SidebarTab = "history" | "saved" | "collections" | "monitors";
@@ -648,6 +649,10 @@ export const useStore = create<State>((set, get) => {
 
     for (const item of flat) {
       let effective = structuredClone(item.request);
+      // Collection/folder auth inheritance (resolve against this collection tree).
+      if (effective.auth.kind === "inherit") {
+        effective = resolveRequestAuth(effective, col, item.id);
+      }
       let status: number | undefined;
       let ok = false;
       let error: string | undefined;
@@ -782,6 +787,12 @@ export const useStore = create<State>((set, get) => {
     });
 
     let effective = structuredClone(request);
+    // Resolve collection/folder-inherited auth before sending.
+    if (effective.auth.kind === "inherit") {
+      const src = get().collectionSource;
+      const col = src ? get().collections.find((c) => c.id === src.collectionId) : undefined;
+      effective = resolveRequestAuth(effective, col, src?.itemId);
+    }
     let vars = get().activeVars();
     const logs: LogLine[] = [];
     const tests: TestResult[] = [];

@@ -36,7 +36,14 @@ export interface Body {
   soapEnvelope: string;
 }
 
-export type AuthKind = "none" | "bearer" | "basic" | "apikey" | "oauth2" | "digest";
+export type AuthKind =
+  | "none"
+  | "bearer"
+  | "basic"
+  | "apikey"
+  | "oauth2"
+  | "digest"
+  | "inherit";
 
 export interface Auth {
   kind: AuthKind;
@@ -206,6 +213,8 @@ export interface CollectionItem {
   kind: "folder" | "request";
   request?: HttpRequest | null;
   children: CollectionItem[];
+  /** Folder-level auth descendants can inherit. */
+  auth?: Auth;
 }
 
 export interface Collection {
@@ -214,4 +223,6 @@ export interface Collection {
   items: CollectionItem[];
   createdAt: number;
   updatedAt: number;
+  /** Collection-level auth descendants can inherit. */
+  auth?: Auth;
 }

@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS collections (
     name        TEXT NOT NULL,
     items       TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    updated_at  INTEGER NOT NULL,
+    auth        TEXT NOT NULL DEFAULT '{}'
 );
 "#;
 
@@ -52,6 +53,13 @@ CREATE TABLE IF NOT EXISTS collections (
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
+    // Migration: add the collection-level `auth` column to pre-existing DBs.
+    // `CREATE TABLE IF NOT EXISTS` won't add a column to an existing table, so
+    // ALTER it and ignore the "duplicate column" error when it's already there.
+    let _ = conn.execute(
+        "ALTER TABLE collections ADD COLUMN auth TEXT NOT NULL DEFAULT '{}'",
+        [],
+    );
     Ok(conn)
 }
 
@@ -222,21 +230,23 @@ pub fn delete_env(conn: &Connection, id: &str) -> anyhow::Result<()> {
 
 pub fn save_collection(conn: &Connection, item: &Collection) -> anyhow::Result<()> {
     let items_json = serde_json::to_string(&item.items)?;
+    let auth_json = serde_json::to_string(&item.auth)?;
     conn.execute(
-        "INSERT INTO collections (id, name, items, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO collections (id, name, items, auth, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             items = excluded.items,
+            auth = excluded.auth,
             updated_at = excluded.updated_at",
-        params![item.id, item.name, items_json, item.created_at, item.updated_at],
+        params![item.id, item.name, items_json, auth_json, item.created_at, item.updated_at],
     )?;
     Ok(())
 }
 
 pub fn list_collections(conn: &Connection) -> anyhow::Result<Vec<Collection>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, items, created_at, updated_at
+        "SELECT id, name, items, created_at, updated_at, auth
          FROM collections ORDER BY name ASC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -244,10 +254,14 @@ pub fn list_collections(conn: &Connection) -> anyhow::Result<Vec<Collection>> {
         let items = serde_json::from_str(&items_json).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
         })?;
+        // `auth` column may be '{}' on rows written before the migration.
+        let auth_json: String = row.get(5).unwrap_or_else(|_| "{}".to_string());
+        let auth = serde_json::from_str(&auth_json).unwrap_or_default();
         Ok(Collection {
             id: row.get(0)?,
             name: row.get(1)?,
             items,
+            auth,
             created_at: row.get(3)?,
             updated_at: row.get(4)?,
         })

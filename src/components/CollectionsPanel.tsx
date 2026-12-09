@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Folder,
   FolderPlus,
+  KeyRound,
   Play,
   Plus,
   Trash2,
@@ -12,9 +13,63 @@ import {
 import { open } from "@tauri-apps/plugin-dialog";
 import { useStore, type ImportSummary } from "../store";
 import { readTextFile, fetchText } from "../lib/api";
-import type { Collection, CollectionItem } from "../lib/types";
+import type { Auth, Collection, CollectionItem } from "../lib/types";
 import { methodColor } from "../lib/format";
+import { defaultAuth } from "../lib/samples";
+import { AuthEditor } from "./RequestPanel";
 import { Button, EmptyState, IconButton, Panel, Segmented, Spinner, cx } from "./ui";
+
+/** Modal for editing a collection's or folder's inheritable auth. */
+function AuthModal({
+  title,
+  initial,
+  onSave,
+  onClose,
+}: {
+  title: string;
+  initial: Auth | undefined;
+  onSave: (auth: Auth) => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<Auth>(initial ?? { ...defaultAuth(), kind: "inherit" });
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <Panel className="w-[34rem] max-w-[92vw] p-4 shadow-2xl" >
+        <div onClick={(e) => e.stopPropagation()} className="space-y-3">
+          <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">{title}</div>
+          <p className="text-[11px] text-slate-400">
+            Requests inside this {title.toLowerCase().includes("folder") ? "folder" : "collection"} with
+            auth set to <b>Inherit from parent</b> will use this.
+          </p>
+          <div className="max-h-[60vh] overflow-auto">
+            <AuthEditor
+              value={draft}
+              onChange={(partial) => setDraft((d) => ({ ...d, ...partial }))}
+              allowInherit
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                onSave(draft);
+                onClose();
+              }}
+            >
+              Save
+            </Button>
+          </div>
+        </div>
+      </Panel>
+    </div>
+  );
+}
 
 function itemMatches(item: CollectionItem, q: string): boolean {
   if (item.kind === "request") {
@@ -161,6 +216,8 @@ function CollectionRow({
   const inputRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState(collection.name);
   const committing = useRef(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const authSet = !!collection.auth && collection.auth.kind !== "none" && collection.auth.kind !== "inherit";
 
   // When this row enters rename mode (right after creation, or on double-click),
   // scroll it into view and focus+select the name field so the collection is
@@ -246,6 +303,13 @@ function CollectionRow({
               <Play size={13} />
             </IconButton>
             <IconButton
+              onClick={() => setAuthOpen(true)}
+              title={authSet ? `Collection auth: ${collection.auth!.kind}` : "Set collection auth"}
+              className={cx(authSet ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
+            >
+              <KeyRound size={13} className={authSet ? "text-indigo-400" : undefined} />
+            </IconButton>
+            <IconButton
               onClick={add}
               disabled={adding}
               title="Add current request"
@@ -263,6 +327,14 @@ function CollectionRow({
           </>
         )}
       </div>
+      {authOpen && (
+        <AuthModal
+          title={`Auth — ${collection.name}`}
+          initial={collection.auth}
+          onSave={(auth) => upsertCollection({ ...collection, auth })}
+          onClose={() => setAuthOpen(false)}
+        />
+      )}
       {isOpen && (
         <div className="pb-1">
           {collection.items.length === 0 ? (

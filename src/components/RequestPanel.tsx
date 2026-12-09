@@ -5,6 +5,7 @@ import type { Auth } from "../lib/types";
 import { methodColor } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
 import { oauth2Token } from "../lib/api";
+import { inheritedAuthSource } from "../lib/authResolve";
 import { BodyEditor } from "./BodyEditor";
 import { ScriptsTab } from "./ScriptsTab";
 import {
@@ -217,7 +218,7 @@ export function RequestPanel() {
             bulkEdit
           />
         )}
-        {builderTab === "auth" && <AuthEditor />}
+        {builderTab === "auth" && <RequestAuthEditor />}
         {builderTab === "body" && <BodyEditor />}
         {builderTab === "scripts" && <ScriptsTab />}
         {builderTab === "network" && <NetworkOptions />}
@@ -369,11 +370,39 @@ function NetworkOptions() {
   );
 }
 
-function AuthEditor() {
+/** Binds the shared AuthEditor to the current request's auth. */
+function RequestAuthEditor() {
   const auth = useStore((s) => s.request.auth);
   const patch = useStore((s) => s.patch);
-  const setAuth = (partial: Partial<Auth>) =>
-    patch({ auth: { ...auth, ...partial } });
+  const source = useStore((s) => s.collectionSource);
+  const collections = useStore((s) => s.collections);
+  const col = source ? collections.find((c) => c.id === source.collectionId) : undefined;
+  const note = auth.kind === "inherit" ? inheritedAuthSource(col, source?.itemId) : null;
+  return (
+    <AuthEditor
+      value={auth}
+      onChange={(partial) => patch({ auth: { ...auth, ...partial } })}
+      allowInherit
+      inheritNote={note}
+    />
+  );
+}
+
+export function AuthEditor({
+  value,
+  onChange,
+  allowInherit = false,
+  inheritNote,
+}: {
+  value: Auth;
+  onChange: (partial: Partial<Auth>) => void;
+  /** Offer "Inherit auth from parent" (only for requests inside a collection). */
+  allowInherit?: boolean;
+  /** Where the inherited auth comes from, shown when kind is "inherit". */
+  inheritNote?: string | null;
+}) {
+  const auth = value;
+  const setAuth = onChange;
 
   const [fetching, setFetching] = useState(false);
   const [tokenMsg, setTokenMsg] = useState<{ text: string; ok: boolean } | null>(null);
@@ -407,6 +436,7 @@ function AuthEditor() {
           value={auth.kind}
           onChange={(e) => setAuth({ kind: e.target.value as Auth["kind"] })}
         >
+          {allowInherit && <option value="inherit">Inherit from parent</option>}
           <option value="none">No Auth</option>
           <option value="bearer">Bearer Token</option>
           <option value="basic">Basic Auth</option>
@@ -415,6 +445,14 @@ function AuthEditor() {
           <option value="digest">Digest Auth</option>
         </Select>
       </Field>
+
+      {auth.kind === "inherit" && (
+        <p className="text-xs text-slate-400 dark:text-slate-500">
+          {inheritNote
+            ? `Using auth inherited from ${inheritNote}.`
+            : "This request inherits auth from its collection or folder. No parent auth is set, so it sends unauthenticated."}
+        </p>
+      )}
 
       {auth.kind === "bearer" && (
         <Field label="Token">

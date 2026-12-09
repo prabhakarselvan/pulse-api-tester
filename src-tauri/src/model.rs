@@ -401,6 +401,10 @@ pub struct CollectionItem {
     /// Present when `kind == "folder"`.
     #[serde(default)]
     pub children: Vec<CollectionItem>,
+    /// Folder-level auth that descendant requests can inherit (kind "inherit"
+    /// or empty = no override at this level).
+    #[serde(default)]
+    pub auth: Auth,
 }
 
 /// A named collection: a tree of folders and saved requests (Postman-style).
@@ -412,6 +416,9 @@ pub struct Collection {
     pub items: Vec<CollectionItem>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Collection-level auth that descendant requests can inherit.
+    #[serde(default)]
+    pub auth: Auth,
 }
 
 /// A named environment: a set of `{{variable}}` substitutions.
