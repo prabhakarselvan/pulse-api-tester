@@ -2,6 +2,7 @@ import { Activity, Moon, PanelBottom, PanelRight, Sun } from "lucide-react";
 import { useStore } from "../store";
 import { IconButton, cx } from "./ui";
 import { EnvControl } from "./EnvManager";
+import { CookieControl } from "./CookieManager";
 import { titleBarLeftInset } from "../lib/platform";
 
 export function TitleBar() {
@@ -28,6 +29,7 @@ export function TitleBar() {
 
       <div className="no-drag ml-auto flex items-center gap-2">
         <EnvControl />
+        <CookieControl />
         <IconButton
           onClick={toggleLayout}
           title={layout === "horizontal" ? "Move response to the bottom" : "Move response to the right"}

@@ -88,9 +88,26 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
     let mut hop_list: Vec<Hop> = Vec::new();
     let mut hops = 0usize;
     let mut digest_retried = false;
+    let now_ms = crate::model::now_millis();
 
     loop {
-        let mut single = perform_single(&url, &method, &headers, body.clone(), &req).await?;
+        // Attach jar cookies for THIS hop's destination (recomputed per hop, so a
+        // cross-origin redirect gets the right cookies), merged with any manual
+        // Cookie header the user set. Then capture Set-Cookie from the response —
+        // including on redirect hops, which is how login→session flows work.
+        let send_headers = apply_jar_cookies(&headers, &url, now_ms);
+        let mut single = perform_single(&url, &method, &send_headers, body.clone(), &req).await?;
+        if crate::net::cookies::enabled() {
+            let set: Vec<String> = single
+                .headers
+                .iter()
+                .filter(|h| h.key.eq_ignore_ascii_case("set-cookie"))
+                .map(|h| h.value.clone())
+                .collect();
+            if !set.is_empty() {
+                crate::net::cookies::store(&url, &set, now_ms);
+            }
+        }
 
         // Record this hop (every redirect + the final request).
         hop_list.push(Hop {
@@ -1273,6 +1290,56 @@ fn strip_body_headers(headers: &mut Vec<(String, String)>) {
     headers.retain(|(k, _)| {
         !(k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-length"))
     });
+}
+
+/// Return a copy of `headers` with the cookie jar's cookies for `url` added,
+/// merged with any manual `Cookie` header (manual cookies win by name).
+fn apply_jar_cookies(
+    headers: &[(String, String)],
+    url: &Url,
+    now_ms: i64,
+) -> Vec<(String, String)> {
+    if !crate::net::cookies::enabled() {
+        return headers.to_vec();
+    }
+    let jar_header = match crate::net::cookies::cookie_header_for(url, now_ms) {
+        Some(h) => h,
+        None => return headers.to_vec(),
+    };
+    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len() + 1);
+    let mut manual: Option<String> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("cookie") {
+            manual = Some(v.clone());
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    let merged = match manual {
+        Some(m) => merge_cookie_headers(&m, &jar_header),
+        None => jar_header,
+    };
+    out.push(("Cookie".into(), merged));
+    out
+}
+
+fn merge_cookie_headers(manual: &str, jar: &str) -> String {
+    let names: std::collections::HashSet<String> = manual
+        .split(';')
+        .filter_map(|p| p.split('=').next())
+        .map(|n| n.trim().to_string())
+        .collect();
+    let mut out = manual.trim().trim_end_matches(';').trim().to_string();
+    for pair in jar.split("; ") {
+        let name = pair.split('=').next().unwrap_or("").trim().to_string();
+        if !names.contains(&name) {
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(pair);
+        }
+    }
+    out
 }
 
 /// Same scheme + host + effective port.

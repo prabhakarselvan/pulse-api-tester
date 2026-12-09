@@ -235,6 +235,45 @@ pub async fn oauth2_token(
     })
 }
 
+// --- Cookie jar -----------------------------------------------------------
+
+/// All cookies currently held in the session jar.
+#[tauri::command]
+pub fn list_cookies() -> Vec<net::cookies::Cookie> {
+    net::cookies::jar()
+        .lock()
+        .map(|j| j.cookies.clone())
+        .unwrap_or_default()
+}
+
+/// Remove every cookie from the jar.
+#[tauri::command]
+pub fn clear_cookies() {
+    if let Ok(mut j) = net::cookies::jar().lock() {
+        j.cookies.clear();
+    }
+}
+
+/// Delete one cookie (identified by domain + path + name).
+#[tauri::command]
+pub fn delete_cookie(domain: String, path: String, name: String) {
+    if let Ok(mut j) = net::cookies::jar().lock() {
+        j.cookies
+            .retain(|c| !(c.domain == domain && c.path == path && c.name == name));
+    }
+}
+
+/// Whether the jar auto-captures and auto-sends cookies.
+#[tauri::command]
+pub fn cookies_enabled() -> bool {
+    net::cookies::enabled()
+}
+
+#[tauri::command]
+pub fn set_cookies_enabled(enabled: bool) {
+    net::cookies::set_enabled(enabled);
+}
+
 #[tauri::command]
 pub fn save_request(state: State<'_, Db>, mut item: SavedRequest) -> Result<SavedRequest, String> {
     if item.id.trim().is_empty() {

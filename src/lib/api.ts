@@ -83,6 +83,26 @@ export const readTextFile = (path: string) =>
 
 export const geoLookup = (ip: string) => invoke<string>("geo_lookup", { ip });
 
+// Cookie jar
+export interface Cookie {
+  domain: string;
+  path: string;
+  name: string;
+  value: string;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite: string;
+  hostOnly: boolean;
+  expires: number | null;
+}
+export const listCookies = () => invoke<Cookie[]>("list_cookies");
+export const clearCookies = () => invoke<void>("clear_cookies");
+export const deleteCookie = (domain: string, path: string, name: string) =>
+  invoke<void>("delete_cookie", { domain, path, name });
+export const cookiesEnabled = () => invoke<boolean>("cookies_enabled");
+export const setCookiesEnabled = (enabled: boolean) =>
+  invoke<void>("set_cookies_enabled", { enabled });
+
 export const fetchWsdl = (url: string) => invoke<string>("fetch_wsdl", { url });
 
 // Generic GET-as-text (the fetch_wsdl command is a plain HTTP GET returning the

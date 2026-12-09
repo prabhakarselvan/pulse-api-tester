@@ -104,6 +104,38 @@ async fn main() {
         return;
     }
 
+    if mode == "cookies" {
+        // httpbin /cookies/set?k=v returns 302 Set-Cookie then redirects to
+        // /cookies, which echoes the cookies it RECEIVED — so a correct jar
+        // makes the final body contain the cookie.
+        let url = args
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| "https://httpbin.org/cookies/set?pulse=works".to_string());
+        let req = base_request(url);
+        match net::execute(req).await {
+            Ok(res) => {
+                println!("STATUS : {} {}", res.status, res.status_text);
+                println!("HOPS   : {}", res.network.hops.len());
+                for (i, h) in res.network.hops.iter().enumerate() {
+                    println!("  {}. {} {} {}", i + 1, h.method, h.status, h.url);
+                }
+                println!("BODY   : {}", res.body.chars().take(240).collect::<String>().replace('\n', " "));
+                if res.body.contains("pulse") && res.body.contains("works") {
+                    println!("RESULT : COOKIE JAR OK ✅ (set on 302, sent on redirect)");
+                } else {
+                    println!("RESULT : cookie not echoed ❌");
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("ERROR  : {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     // digest
     let url = args
         .get(2)
