@@ -3,6 +3,7 @@
 //! and protocol detail.
 
 pub mod client;
+pub mod digest;
 pub mod dns;
 pub mod realtime;
 pub mod stream;

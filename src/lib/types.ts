@@ -36,16 +36,30 @@ export interface Body {
   soapEnvelope: string;
 }
 
-export type AuthKind = "none" | "bearer" | "basic" | "apikey";
+export type AuthKind = "none" | "bearer" | "basic" | "apikey" | "oauth2" | "digest";
 
 export interface Auth {
   kind: AuthKind;
   token: string;
+  /** Shared by basic, digest, and the OAuth2 password grant. */
   username: string;
   password: string;
   apiKeyName: string;
   apiKeyValue: string;
   apiKeyIn: "header" | "query";
+  // --- OAuth 2.0 ---
+  grantType: "client_credentials" | "password" | "authorization_code";
+  tokenUrl: string;
+  clientId: string;
+  clientSecret: string;
+  scope: string;
+  audience: string;
+  /** How client credentials reach the token endpoint. */
+  clientAuth: "body" | "basic";
+  /** Access token fetched from the token endpoint (applied on send). */
+  accessToken: string;
+  /** Header prefix for the access token (default "Bearer"). */
+  tokenPrefix: string;
 }
 
 export interface HttpRequest {

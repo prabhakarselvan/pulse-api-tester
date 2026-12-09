@@ -1,11 +1,12 @@
 //! Tauri commands — the `invoke` surface the React frontend calls.
 
 use crate::model::{
-    now_millis, Auth, Body, Collection, HistoryEntry, HttpRequest, HttpResponse, SavedEnvironment,
-    SavedRequest,
+    now_millis, Auth, Body, Collection, HistoryEntry, HttpRequest, HttpResponse, KeyValue,
+    SavedEnvironment, SavedRequest,
 };
 use crate::net;
 use crate::store::{self, Db};
+use base64::Engine as _;
 use std::collections::HashMap;
 use tauri::State;
 use uuid::Uuid;
@@ -61,6 +62,177 @@ pub async fn probe_request(
         _ => request,
     };
     net::execute(effective).await
+}
+
+/// Result of an OAuth 2.0 token request.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthTokenResult {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: Option<i64>,
+    pub scope: String,
+    pub status: u16,
+    /// Present when the token endpoint returned an error (or no token).
+    pub error: Option<String>,
+    /// The raw token-endpoint response body (for debugging).
+    pub raw: String,
+}
+
+/// Fetch an OAuth 2.0 access token from the configured token endpoint.
+///
+/// Supports the fully-automatable grants — `client_credentials` and `password`
+/// (and `authorization_code` when the caller already has a code). The request
+/// goes through the same instrumented TLS stack as every other request, so it
+/// works through the corporate proxy. Client credentials are sent either in the
+/// body or as an HTTP Basic header per `client_auth`.
+#[tauri::command]
+pub async fn oauth2_token(
+    auth: Auth,
+    variables: Option<HashMap<String, String>>,
+) -> Result<OAuthTokenResult, String> {
+    // Resolve {{vars}} in the OAuth fields first.
+    let a = match &variables {
+        Some(v) if !v.is_empty() => {
+            let mut a = auth.clone();
+            a.token_url = apply_vars(&a.token_url, v);
+            a.client_id = apply_vars(&a.client_id, v);
+            a.client_secret = apply_vars(&a.client_secret, v);
+            a.scope = apply_vars(&a.scope, v);
+            a.audience = apply_vars(&a.audience, v);
+            a.username = apply_vars(&a.username, v);
+            a.password = apply_vars(&a.password, v);
+            a
+        }
+        _ => auth,
+    };
+
+    if a.token_url.trim().is_empty() {
+        return Err("OAuth2: token URL is empty".into());
+    }
+
+    let grant = if a.grant_type.trim().is_empty() {
+        "client_credentials"
+    } else {
+        a.grant_type.trim()
+    };
+
+    // Build the form body.
+    let mut form: Vec<(String, String)> = vec![("grant_type".into(), grant.to_string())];
+    if !a.scope.trim().is_empty() {
+        form.push(("scope".into(), a.scope.trim().to_string()));
+    }
+    if !a.audience.trim().is_empty() {
+        form.push(("audience".into(), a.audience.trim().to_string()));
+    }
+    if grant == "password" {
+        form.push(("username".into(), a.username.clone()));
+        form.push(("password".into(), a.password.clone()));
+    }
+
+    let mut headers: Vec<KeyValue> = vec![
+        KeyValue {
+            enabled: true,
+            key: "Content-Type".into(),
+            value: "application/x-www-form-urlencoded".into(),
+        },
+        KeyValue {
+            enabled: true,
+            key: "Accept".into(),
+            value: "application/json".into(),
+        },
+    ];
+
+    // Client credentials: Basic header vs form body.
+    if a.client_auth == "basic" {
+        let raw = format!("{}:{}", a.client_id, a.client_secret);
+        let enc = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        headers.push(KeyValue {
+            enabled: true,
+            key: "Authorization".into(),
+            value: format!("Basic {enc}"),
+        });
+    } else {
+        if !a.client_id.is_empty() {
+            form.push(("client_id".into(), a.client_id.clone()));
+        }
+        if !a.client_secret.is_empty() {
+            form.push(("client_secret".into(), a.client_secret.clone()));
+        }
+    }
+
+    let body_raw = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .finish();
+
+    let token_req = HttpRequest {
+        method: "POST".into(),
+        url: a.token_url.clone(),
+        query_params: Vec::new(),
+        headers,
+        body: Body {
+            mode: "text".into(),
+            raw: body_raw,
+            ..Default::default()
+        },
+        auth: Auth::default(),
+        follow_redirects: true,
+        timeout_ms: 30_000,
+        verify_tls: true,
+        pre_request_script: String::new(),
+        post_response_script: String::new(),
+        reuse_connection: false,
+        proxy_url: String::new(),
+        client_cert_pem: String::new(),
+        client_key_pem: String::new(),
+    };
+
+    let resp = net::execute(token_req).await?;
+
+    let json: serde_json::Value =
+        serde_json::from_str(&resp.body).unwrap_or(serde_json::Value::Null);
+    let get_str = |k: &str| {
+        json.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let access_token = get_str("access_token");
+    let token_type = get_str("token_type");
+    let expires_in = json.get("expires_in").and_then(|v| v.as_i64());
+    let scope = get_str("scope");
+
+    let endpoint_error = json.get("error").and_then(|v| v.as_str()).map(|e| {
+        let desc = json
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if desc.is_empty() {
+            e.to_string()
+        } else {
+            format!("{e}: {desc}")
+        }
+    });
+    let ok_2xx = (200..300).contains(&resp.status);
+    let error = if access_token.is_empty() {
+        Some(endpoint_error.unwrap_or_else(|| {
+            format!("token endpoint returned HTTP {} with no access_token", resp.status)
+        }))
+    } else if !ok_2xx {
+        endpoint_error
+    } else {
+        None
+    };
+
+    Ok(OAuthTokenResult {
+        access_token,
+        token_type,
+        expires_in,
+        scope,
+        status: resp.status,
+        error,
+        raw: resp.body,
+    })
 }
 
 #[tauri::command]
@@ -291,6 +463,12 @@ fn substitute_request(req: &HttpRequest, vars: &HashMap<String, String>) -> Http
     r.auth.password = apply_vars(&r.auth.password, vars);
     r.auth.api_key_name = apply_vars(&r.auth.api_key_name, vars);
     r.auth.api_key_value = apply_vars(&r.auth.api_key_value, vars);
+    r.auth.access_token = apply_vars(&r.auth.access_token, vars);
+    r.auth.token_url = apply_vars(&r.auth.token_url, vars);
+    r.auth.client_id = apply_vars(&r.auth.client_id, vars);
+    r.auth.client_secret = apply_vars(&r.auth.client_secret, vars);
+    r.auth.scope = apply_vars(&r.auth.scope, vars);
+    r.auth.audience = apply_vars(&r.auth.audience, vars);
     r.proxy_url = apply_vars(&r.proxy_url, vars);
     r
 }

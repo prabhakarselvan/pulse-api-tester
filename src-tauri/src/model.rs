@@ -107,10 +107,11 @@ impl Default for Body {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Auth {
-    /// "none" | "bearer" | "basic" | "apikey"
+    /// "none" | "bearer" | "basic" | "apikey" | "oauth2" | "digest"
     pub kind: String,
     #[serde(default)]
     pub token: String,
+    /// Shared by basic, digest, and the OAuth2 password grant.
     #[serde(default)]
     pub username: String,
     #[serde(default)]
@@ -122,6 +123,32 @@ pub struct Auth {
     /// "header" | "query"
     #[serde(default)]
     pub api_key_in: String,
+
+    // --- OAuth 2.0 ---
+    /// "client_credentials" | "password" | "authorization_code"
+    #[serde(default)]
+    pub grant_type: String,
+    #[serde(default)]
+    pub token_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub scope: String,
+    /// Some providers (Auth0, etc.) require an audience parameter.
+    #[serde(default)]
+    pub audience: String,
+    /// How client credentials are sent to the token endpoint:
+    /// "body" (form fields) | "basic" (HTTP Basic header).
+    #[serde(default)]
+    pub client_auth: String,
+    /// The access token fetched from the token endpoint (applied on send).
+    #[serde(default)]
+    pub access_token: String,
+    /// Header prefix for the access token (default "Bearer").
+    #[serde(default)]
+    pub token_prefix: String,
 }
 
 impl Default for Auth {
@@ -134,6 +161,15 @@ impl Default for Auth {
             api_key_name: String::new(),
             api_key_value: String::new(),
             api_key_in: "header".into(),
+            grant_type: "client_credentials".into(),
+            token_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            scope: String::new(),
+            audience: String::new(),
+            client_auth: "body".into(),
+            access_token: String::new(),
+            token_prefix: "Bearer".into(),
         }
     }
 }

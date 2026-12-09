@@ -31,6 +31,15 @@ export const defaultAuth = (): Auth => ({
   apiKeyName: "",
   apiKeyValue: "",
   apiKeyIn: "header",
+  grantType: "client_credentials",
+  tokenUrl: "",
+  clientId: "",
+  clientSecret: "",
+  scope: "",
+  audience: "",
+  clientAuth: "body",
+  accessToken: "",
+  tokenPrefix: "Bearer",
 });
 
 export function defaultRequest(): HttpRequest {

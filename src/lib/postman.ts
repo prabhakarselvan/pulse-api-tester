@@ -56,8 +56,38 @@ function mapAuth(a: any): Auth {
       auth.apiKeyIn = authVal(a.apikey, "in") === "query" ? "query" : "header";
       break;
     }
+    case "digest":
+      auth.kind = "digest";
+      auth.username = authVal(a.digest, "username");
+      auth.password = authVal(a.digest, "password");
+      break;
+    case "oauth2": {
+      auth.kind = "oauth2";
+      const pmGrant = authVal(a.oauth2, "grant_type");
+      auth.grantType =
+        pmGrant === "password_credentials" || pmGrant === "password"
+          ? "password"
+          : pmGrant.startsWith("authorization_code") || pmGrant === "implicit"
+            ? "authorization_code"
+            : "client_credentials";
+      auth.tokenUrl = authVal(a.oauth2, "accessTokenUrl");
+      auth.clientId = authVal(a.oauth2, "clientId");
+      auth.clientSecret = authVal(a.oauth2, "clientSecret");
+      auth.scope = authVal(a.oauth2, "scope");
+      auth.audience = authVal(a.oauth2, "audience");
+      auth.username = authVal(a.oauth2, "username");
+      auth.password = authVal(a.oauth2, "password");
+      // Postman "header" means HTTP Basic; "body" means form fields.
+      auth.clientAuth =
+        authVal(a.oauth2, "client_authentication") === "header" ? "basic" : "body";
+      // Carry any already-fetched token so the request works immediately.
+      auth.accessToken = authVal(a.oauth2, "accessToken");
+      const prefix = authVal(a.oauth2, "headerPrefix");
+      if (prefix) auth.tokenPrefix = prefix;
+      break;
+    }
     default:
-      // oauth2 / digest / etc. are not represented — leave as "none".
+      // oauth1 / hawk / ntlm / awsv4 / edgegrid aren't represented — leave "none".
       break;
   }
   return auth;

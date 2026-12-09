@@ -31,6 +31,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::send_request,
             commands::probe_request,
+            commands::oauth2_token,
             commands::save_request,
             commands::list_saved,
             commands::delete_saved,

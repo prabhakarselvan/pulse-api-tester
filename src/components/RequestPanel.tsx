@@ -4,6 +4,7 @@ import { useStore, type BuilderTab } from "../store";
 import type { Auth } from "../lib/types";
 import { methodColor } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
+import { oauth2Token } from "../lib/api";
 import { BodyEditor } from "./BodyEditor";
 import { ScriptsTab } from "./ScriptsTab";
 import {
@@ -354,6 +355,31 @@ function AuthEditor() {
   const setAuth = (partial: Partial<Auth>) =>
     patch({ auth: { ...auth, ...partial } });
 
+  const [fetching, setFetching] = useState(false);
+  const [tokenMsg, setTokenMsg] = useState<{ text: string; ok: boolean } | null>(null);
+
+  const getToken = async () => {
+    setFetching(true);
+    setTokenMsg(null);
+    try {
+      const vars = useStore.getState().activeVars();
+      const r = await oauth2Token(auth, vars);
+      if (r.accessToken) {
+        setAuth({ accessToken: r.accessToken });
+        setTokenMsg({
+          text: `Token received${r.expiresIn ? ` · expires in ${r.expiresIn}s` : ""}`,
+          ok: true,
+        });
+      } else {
+        setTokenMsg({ text: r.error || "No access token returned", ok: false });
+      }
+    } catch (e) {
+      setTokenMsg({ text: e instanceof Error ? e.message : String(e), ok: false });
+    } finally {
+      setFetching(false);
+    }
+  };
+
   return (
     <div className="max-w-xl space-y-3">
       <Field label="Type">
@@ -365,6 +391,8 @@ function AuthEditor() {
           <option value="bearer">Bearer Token</option>
           <option value="basic">Basic Auth</option>
           <option value="apikey">API Key</option>
+          <option value="oauth2">OAuth 2.0</option>
+          <option value="digest">Digest Auth</option>
         </Select>
       </Field>
 
@@ -379,7 +407,7 @@ function AuthEditor() {
         </Field>
       )}
 
-      {auth.kind === "basic" && (
+      {(auth.kind === "basic" || auth.kind === "digest") && (
         <>
           <Field label="Username">
             <TextInput
@@ -394,6 +422,12 @@ function AuthEditor() {
               onChange={(e) => setAuth({ password: e.target.value })}
             />
           </Field>
+          {auth.kind === "digest" && (
+            <p className="text-xs text-slate-400 dark:text-slate-500">
+              Digest sends an unauthenticated request first, then answers the
+              server’s challenge (MD5 / SHA-256) automatically.
+            </p>
+          )}
         </>
       )}
 
@@ -424,6 +458,120 @@ function AuthEditor() {
               <option value="query">Query param</option>
             </Select>
           </Field>
+        </>
+      )}
+
+      {auth.kind === "oauth2" && (
+        <>
+          <Field label="Grant type">
+            <Select
+              value={auth.grantType}
+              onChange={(e) =>
+                setAuth({ grantType: e.target.value as Auth["grantType"] })
+              }
+            >
+              <option value="client_credentials">Client Credentials</option>
+              <option value="password">Password Credentials</option>
+              <option value="authorization_code">Authorization Code</option>
+            </Select>
+          </Field>
+          <Field label="Access Token URL">
+            <TextInput
+              value={auth.tokenUrl}
+              onChange={(e) => setAuth({ tokenUrl: e.target.value })}
+              placeholder="https://id.example.com/oauth/token"
+              className="font-mono"
+            />
+          </Field>
+          <Field label="Client ID">
+            <TextInput
+              value={auth.clientId}
+              onChange={(e) => setAuth({ clientId: e.target.value })}
+            />
+          </Field>
+          <Field label="Client Secret">
+            <TextInput
+              type="password"
+              value={auth.clientSecret}
+              onChange={(e) => setAuth({ clientSecret: e.target.value })}
+            />
+          </Field>
+          {auth.grantType === "password" && (
+            <>
+              <Field label="Username">
+                <TextInput
+                  value={auth.username}
+                  onChange={(e) => setAuth({ username: e.target.value })}
+                />
+              </Field>
+              <Field label="Password">
+                <TextInput
+                  type="password"
+                  value={auth.password}
+                  onChange={(e) => setAuth({ password: e.target.value })}
+                />
+              </Field>
+            </>
+          )}
+          <Field label="Scope">
+            <TextInput
+              value={auth.scope}
+              onChange={(e) => setAuth({ scope: e.target.value })}
+              placeholder="read write (space-separated)"
+            />
+          </Field>
+          <Field label="Audience">
+            <TextInput
+              value={auth.audience}
+              onChange={(e) => setAuth({ audience: e.target.value })}
+              placeholder="optional (Auth0 etc.)"
+            />
+          </Field>
+          <Field label="Client auth">
+            <Select
+              value={auth.clientAuth}
+              onChange={(e) =>
+                setAuth({ clientAuth: e.target.value as "body" | "basic" })
+              }
+            >
+              <option value="body">Send in body</option>
+              <option value="basic">Send as Basic auth header</option>
+            </Select>
+          </Field>
+          {auth.grantType === "authorization_code" && (
+            <p className="text-xs text-amber-500">
+              Authorization Code needs a browser redirect to obtain a code. Paste a
+              token directly into the field below for now, or use Client Credentials /
+              Password which fetch automatically.
+            </p>
+          )}
+          <Field label="Access Token">
+            <TextInput
+              value={auth.accessToken}
+              onChange={(e) => setAuth({ accessToken: e.target.value })}
+              placeholder="fetched token — applied on send"
+              className="font-mono"
+            />
+          </Field>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="primary"
+              onClick={getToken}
+              disabled={fetching || auth.grantType === "authorization_code"}
+            >
+              {fetching && <Spinner />} Get New Access Token
+            </Button>
+            {tokenMsg && (
+              <span
+                className={cx(
+                  "text-[11px]",
+                  tokenMsg.ok ? "text-emerald-500" : "text-rose-500",
+                )}
+              >
+                {tokenMsg.text}
+              </span>
+            )}
+          </div>
         </>
       )}
 

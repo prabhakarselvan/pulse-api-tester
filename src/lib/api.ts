@@ -3,6 +3,7 @@
 
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type {
+  Auth,
   Collection,
   HistoryEntry,
   HttpRequest,
@@ -13,6 +14,20 @@ import type {
   Timings,
 } from "./types";
 import { injectDynamicVars } from "./dynamic";
+
+export interface OAuthTokenResult {
+  accessToken: string;
+  tokenType: string;
+  expiresIn: number | null;
+  scope: string;
+  status: number;
+  error: string | null;
+  raw: string;
+}
+
+/** Fetch an OAuth 2.0 access token from the token endpoint configured in `auth`. */
+export const oauth2Token = (auth: Auth, variables?: Record<string, string>) =>
+  invoke<OAuthTokenResult>("oauth2_token", { auth, variables });
 
 export const sendRequest = (
   request: HttpRequest,

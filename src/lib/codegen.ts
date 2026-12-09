@@ -51,6 +51,13 @@ export function effectiveHeaders(req: HttpRequest): KeyValue[] {
   if (a.kind === "apikey" && a.apiKeyIn === "header" && a.apiKeyName) {
     out.push({ enabled: true, key: a.apiKeyName, value: a.apiKeyValue });
   }
+  // OAuth2: stamp the already-fetched access token (the token exchange itself
+  // isn't part of a copied snippet). Digest can't be expressed as a static
+  // header — cURL gets --digest below; other targets omit it.
+  if (a.kind === "oauth2" && a.accessToken) {
+    const prefix = (a.tokenPrefix || "Bearer").trim();
+    out.push({ enabled: true, key: "Authorization", value: `${prefix} ${a.accessToken}` });
+  }
   return out;
 }
 
@@ -117,6 +124,10 @@ export function toCurl(req: HttpRequest): string {
   const lines = [`curl -X ${req.method} ${sq(fullUrl(req))}`];
   if (req.followRedirects) lines[0] = `curl -L -X ${req.method} ${sq(fullUrl(req))}`;
   if (!req.verifyTls) lines[0] += " -k";
+  // Digest is a challenge-response, so cURL computes it itself from --digest -u.
+  if (req.auth.kind === "digest") {
+    lines.push(`  --digest -u ${sq(`${req.auth.username}:${req.auth.password}`)}`);
+  }
   for (const h of effectiveHeaders(req)) lines.push(`  -H ${sq(`${h.key}: ${h.value}`)}`);
   if (req.body.mode === "multipart") {
     for (const f of req.body.multipart.filter((f) => f.enabled && f.key)) {

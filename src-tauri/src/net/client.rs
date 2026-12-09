@@ -87,6 +87,7 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
     let mut redirects: Vec<RedirectHop> = Vec::new();
     let mut hop_list: Vec<Hop> = Vec::new();
     let mut hops = 0usize;
+    let mut digest_retried = false;
 
     loop {
         let mut single = perform_single(&url, &method, &headers, body.clone(), &req).await?;
@@ -108,6 +109,20 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
                 ..single.timings.clone()
             },
         });
+
+        // Digest auth (RFC 2617 / 7616): on a 401 challenge, compute the
+        // response from the server's WWW-Authenticate nonce and retry ONCE on
+        // the same URL. Guarded so a server that keeps 401-ing can't loop.
+        if req.auth.kind == "digest" && single.status == 401 && !digest_retried {
+            if let Some(h) =
+                crate::net::digest::respond(&req.auth, &method, &url, &single.headers, &body)
+            {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                headers.push(("Authorization".into(), h));
+                digest_retried = true;
+                continue;
+            }
+        }
 
         let is_redirect = matches!(single.status, 301 | 302 | 303 | 307 | 308);
         if req.follow_redirects && is_redirect && hops < MAX_REDIRECTS {
@@ -1235,6 +1250,19 @@ pub(crate) fn apply_auth(auth: &Auth, headers: &mut Vec<(String, String)>) {
         "apikey" => {
             if auth.api_key_in == "header" && !auth.api_key_name.is_empty() {
                 headers.push((auth.api_key_name.clone(), auth.api_key_value.clone()));
+            }
+        }
+        "oauth2" => {
+            // The token is fetched out-of-band (the `oauth2_token` command / the
+            // "Get New Access Token" button) and stored on the auth config. Here
+            // we just stamp it. Digest is handled as a 401 retry, not here.
+            if !auth.access_token.is_empty() {
+                let prefix = if auth.token_prefix.trim().is_empty() {
+                    "Bearer"
+                } else {
+                    auth.token_prefix.trim()
+                };
+                headers.push(("Authorization".into(), format!("{prefix} {}", auth.access_token)));
             }
         }
         _ => {}
