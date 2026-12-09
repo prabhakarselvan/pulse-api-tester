@@ -205,6 +205,7 @@ export function RequestPanel() {
             onChange={(queryParams) => patch({ queryParams })}
             keyPlaceholder="param"
             valuePlaceholder="value"
+            bulkEdit
           />
         )}
         {builderTab === "headers" && (
@@ -213,6 +214,7 @@ export function RequestPanel() {
             onChange={(headers) => patch({ headers })}
             keyPlaceholder="Header-Name"
             valuePlaceholder="value"
+            bulkEdit
           />
         )}
         {builderTab === "auth" && <AuthEditor />}

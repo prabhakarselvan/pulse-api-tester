@@ -37,6 +37,7 @@ pub fn run() {
             commands::delete_cookie,
             commands::cookies_enabled,
             commands::set_cookies_enabled,
+            commands::write_file,
             commands::save_request,
             commands::list_saved,
             commands::delete_saved,

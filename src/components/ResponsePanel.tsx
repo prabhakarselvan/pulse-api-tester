@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, Check, Copy, Radio } from "lucide-react";
+import { AlertTriangle, Check, Copy, Download, Radio } from "lucide-react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { writeFile } from "../lib/api";
 import { useStore, type ResponseTab, type BodyView } from "../store";
 import type { HttpResponse, KeyValue } from "../lib/types";
 import { parseSoapFault, type SoapFault } from "../lib/soap";
@@ -106,8 +108,27 @@ export function ResponsePanel() {
   );
 }
 
+function extForContentType(ct: string | null | undefined): string {
+  const c = (ct || "").toLowerCase();
+  if (c.includes("json")) return ".json";
+  if (c.includes("html")) return ".html";
+  if (c.includes("xml")) return ".xml";
+  if (c.includes("csv")) return ".csv";
+  if (c.includes("javascript")) return ".js";
+  if (c.includes("image/png")) return ".png";
+  if (c.includes("image/jpeg")) return ".jpg";
+  if (c.includes("image/gif")) return ".gif";
+  if (c.includes("image/svg")) return ".svg";
+  if (c.includes("image/webp")) return ".webp";
+  if (c.includes("pdf")) return ".pdf";
+  if (c.includes("octet-stream")) return ".bin";
+  if (c.includes("text/plain")) return ".txt";
+  return "";
+}
+
 function StatusBar({ res }: { res: HttpResponse }) {
   const [copied, setCopied] = useState(false);
+  const [saved, setSaved] = useState(false);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(res.body);
@@ -115,6 +136,23 @@ function StatusBar({ res }: { res: HttpResponse }) {
       setTimeout(() => setCopied(false), 1200);
     } catch {
       /* clipboard may be unavailable */
+    }
+  };
+  const saveToFile = async () => {
+    try {
+      const path = await save({ defaultPath: `response${extForContentType(res.contentType)}` });
+      if (!path) return;
+      // Binary/image responses come back as base64; text responses as a string.
+      const binary = !!res.bodyBase64 && (isImageType(res.contentType) || !res.body);
+      if (binary && res.bodyBase64) {
+        await writeFile(path, res.bodyBase64, true);
+      } else {
+        await writeFile(path, res.body, false);
+      }
+      setSaved(true);
+      setTimeout(() => setSaved(false), 1200);
+    } catch {
+      /* dialog cancelled or write failed */
     }
   };
   return (
@@ -129,8 +167,11 @@ function StatusBar({ res }: { res: HttpResponse }) {
           {res.contentType.split(";")[0]}
         </span>
       )}
-      <div className="ml-auto">
-        <IconButton onClick={copy} aria-label="Copy body">
+      <div className="ml-auto flex items-center gap-1">
+        <IconButton onClick={saveToFile} aria-label="Save response to file" title="Save response to file">
+          {saved ? <Check size={14} className="text-emerald-500" /> : <Download size={14} />}
+        </IconButton>
+        <IconButton onClick={copy} aria-label="Copy body" title="Copy body">
           {copied ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
         </IconButton>
       </div>

@@ -274,6 +274,23 @@ pub fn set_cookies_enabled(enabled: bool) {
     net::cookies::set_enabled(enabled);
 }
 
+/// Write a response (or any content) to a user-chosen file. `base64` decodes the
+/// contents to raw bytes first (used for binary/image responses).
+#[tauri::command]
+pub fn write_file(path: String, contents: String, base64: bool) -> Result<(), String> {
+    use std::io::Write;
+    let bytes: Vec<u8> = if base64 {
+        base64::engine::general_purpose::STANDARD
+            .decode(contents.as_bytes())
+            .map_err(|e| e.to_string())?
+    } else {
+        contents.into_bytes()
+    };
+    let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    f.write_all(&bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn save_request(state: State<'_, Db>, mut item: SavedRequest) -> Result<SavedRequest, String> {
     if item.id.trim().is_empty() {

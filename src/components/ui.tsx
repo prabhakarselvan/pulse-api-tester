@@ -1,3 +1,4 @@
+import { useState } from "react";
 import clsx from "clsx";
 import { Plus, Trash2 } from "lucide-react";
 import type { KeyValue } from "../lib/types";
@@ -219,17 +220,72 @@ export function EmptyState({
 }
 
 // --- Key/Value editor ------------------------------------------------------
+/** Serialize rows to Postman-style bulk text (`key:value`, `//` = disabled). */
+function kvToText(items: KeyValue[]): string {
+  return items.map((r) => `${r.enabled ? "" : "//"}${r.key}:${r.value}`).join("\n");
+}
+function kvFromText(text: string): KeyValue[] {
+  const out: KeyValue[] = [];
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    const enabled = !t.startsWith("//");
+    const body = enabled ? t : t.slice(2).trim();
+    const idx = body.indexOf(":");
+    const key = (idx === -1 ? body : body.slice(0, idx)).trim();
+    const value = idx === -1 ? "" : body.slice(idx + 1).trim();
+    out.push({ enabled, key, value });
+  }
+  return out;
+}
+
 export function KeyValueEditor({
   items,
   onChange,
   keyPlaceholder = "Key",
   valuePlaceholder = "Value",
+  bulkEdit = false,
 }: {
   items: KeyValue[];
   onChange: (items: KeyValue[]) => void;
   keyPlaceholder?: string;
   valuePlaceholder?: string;
+  /** Offer a Postman-style "Bulk edit" toggle (paste key:value lines). */
+  bulkEdit?: boolean;
 }) {
+  const [bulk, setBulk] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  const enterBulk = () => {
+    setDraft(kvToText(items));
+    setBulk(true);
+  };
+
+  if (bulkEdit && bulk) {
+    return (
+      <div className="space-y-1">
+        <div className="flex justify-end">
+          <button
+            onClick={() => setBulk(false)}
+            className="no-drag text-[11px] text-indigo-500 transition hover:underline"
+          >
+            Key-value edit
+          </button>
+        </div>
+        <textarea
+          value={draft}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            onChange(kvFromText(e.target.value));
+          }}
+          spellCheck={false}
+          placeholder={`${keyPlaceholder}:${valuePlaceholder}\n// disabled line`}
+          className="no-drag h-40 w-full resize-y rounded-lg border border-slate-200 bg-white p-2 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 focus:border-indigo-400 dark:border-white/[0.07] dark:bg-white/[0.02] dark:text-slate-100 dark:placeholder:text-slate-600"
+        />
+      </div>
+    );
+  }
+
   // Render all items plus a trailing blank row for quick entry.
   const rows = [...items, emptyKV()];
 
@@ -249,9 +305,20 @@ export function KeyValueEditor({
   };
 
   return (
-    <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-white/[0.07]">
-      {rows.map((row, i) => {
-        const isBlank = i === items.length;
+    <div className="space-y-1">
+      {bulkEdit && (
+        <div className="flex justify-end">
+          <button
+            onClick={enterBulk}
+            className="no-drag text-[11px] text-indigo-500 transition hover:underline"
+          >
+            Bulk edit
+          </button>
+        </div>
+      )}
+      <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-white/[0.07]">
+        {rows.map((row, i) => {
+          const isBlank = i === items.length;
         return (
           <div
             key={i}
@@ -288,7 +355,8 @@ export function KeyValueEditor({
             )}
           </div>
         );
-      })}
+        })}
+      </div>
     </div>
   );
 }

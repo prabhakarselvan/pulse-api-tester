@@ -80,6 +80,8 @@ export const deleteCollection = (id: string) =>
   invoke<void>("delete_collection", { id });
 export const readTextFile = (path: string) =>
   invoke<string>("read_text_file", { path });
+export const writeFile = (path: string, contents: string, base64 = false) =>
+  invoke<void>("write_file", { path, contents, base64 });
 
 export const geoLookup = (ip: string) => invoke<string>("geo_lookup", { ip });
 
