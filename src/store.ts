@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import * as api from "./lib/api";
 import type {
+  Auth,
   Collection,
   CollectionItem,
   HistoryEntry,
@@ -283,6 +284,11 @@ interface State {
   upsertCollection: (c: Collection) => Promise<Collection>;
   removeCollection: (id: string) => Promise<void>;
   addToCollection: (collectionId: string, name: string) => Promise<void>;
+  // Per-item housekeeping (rename / duplicate / delete / folder auth).
+  renameCollectionItem: (collectionId: string, itemId: string, name: string) => Promise<void>;
+  duplicateCollectionItem: (collectionId: string, itemId: string) => Promise<void>;
+  deleteCollectionItem: (collectionId: string, itemId: string) => Promise<void>;
+  setCollectionItemAuth: (collectionId: string, itemId: string, auth: Auth) => Promise<void>;
   importPostman: (jsonTexts: string[]) => Promise<ImportSummary>;
   importOpenApi: (texts: string[], urlHint?: string) => Promise<ImportSummary>;
 
@@ -1051,6 +1057,101 @@ export const useStore = create<State>((set, get) => {
       children: [],
     };
     await get().upsertCollection({ ...col, items: [...col.items, item] });
+  },
+
+  renameCollectionItem: async (collectionId, itemId, name) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    const clean = name.trim();
+    if (!clean) return;
+    let found = false;
+    const walk = (items: CollectionItem[]): CollectionItem[] =>
+      items.map((it) => {
+        if (it.id === itemId) {
+          found = true;
+          return { ...it, name: clean };
+        }
+        if (it.children?.length) return { ...it, children: walk(it.children) };
+        return it;
+      });
+    const items = walk(col.items);
+    if (!found) return;
+    await get().upsertCollection({ ...col, items });
+    // Keep the loaded request's label in sync if it's the one we renamed.
+    const src = get().collectionSource;
+    if (src && src.collectionId === collectionId && src.itemId === itemId) {
+      set({ collectionSource: { ...src, itemName: clean }, requestName: clean });
+    }
+  },
+
+  duplicateCollectionItem: async (collectionId, itemId) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    const cloneDeep = (it: CollectionItem): CollectionItem => ({
+      ...structuredClone(it),
+      id: crypto.randomUUID(),
+      children: (it.children ?? []).map(cloneDeep),
+    });
+    let done = false;
+    const walk = (items: CollectionItem[]): CollectionItem[] => {
+      const out: CollectionItem[] = [];
+      for (const it of items) {
+        out.push(it.children?.length ? { ...it, children: walk(it.children) } : it);
+        if (!done && it.id === itemId) {
+          const dup = cloneDeep(it);
+          dup.name = `${it.name} copy`;
+          out.push(dup); // insert the copy right after the original
+          done = true;
+        }
+      }
+      return out;
+    };
+    const items = walk(col.items);
+    if (!done) return;
+    await get().upsertCollection({ ...col, items });
+  },
+
+  deleteCollectionItem: async (collectionId, itemId) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    let removed = false;
+    const walk = (items: CollectionItem[]): CollectionItem[] =>
+      items
+        .filter((it) => {
+          if (it.id === itemId) {
+            removed = true;
+            return false;
+          }
+          return true;
+        })
+        .map((it) => (it.children?.length ? { ...it, children: walk(it.children) } : it));
+    const items = walk(col.items);
+    if (!removed) return;
+    await get().upsertCollection({ ...col, items });
+    // If the loaded request lived in what we deleted, detach it so Save doesn't
+    // write back to a gone item.
+    const src = get().collectionSource;
+    if (src && src.collectionId === collectionId && src.itemId === itemId) {
+      set({ collectionSource: null });
+    }
+  },
+
+  setCollectionItemAuth: async (collectionId, itemId, auth) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    let found = false;
+    const walk = (items: CollectionItem[]): CollectionItem[] =>
+      items.map((it) => {
+        if (it.id === itemId) {
+          found = true;
+          return { ...it, auth };
+        }
+        if (it.children?.length) return { ...it, children: walk(it.children) };
+        return it;
+      });
+    const items = walk(col.items);
+    if (!found) return;
+    await get().upsertCollection({ ...col, items });
   },
 
   importPostman: async (jsonTexts) => {

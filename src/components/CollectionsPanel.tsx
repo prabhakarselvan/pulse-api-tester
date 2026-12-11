@@ -2,9 +2,11 @@ import { useState, useRef, useEffect } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Folder,
   FolderPlus,
   KeyRound,
+  Pencil,
   Play,
   Plus,
   Trash2,
@@ -373,21 +375,140 @@ function ItemRow({
   const [open, setOpen] = useState(false);
   const isOpen = forceOpen || open;
   const loadCollectionRequest = useStore((s) => s.loadCollectionRequest);
+  const renameItem = useStore((s) => s.renameCollectionItem);
+  const duplicateItem = useStore((s) => s.duplicateCollectionItem);
+  const deleteItem = useStore((s) => s.deleteCollectionItem);
+  const setItemAuth = useStore((s) => s.setCollectionItemAuth);
   const pad = { paddingLeft: `${depth * 14 + 12}px` };
 
-  if (item.kind === "folder") {
+  const isFolder = item.kind === "folder";
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState(item.name);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const delTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const committing = useRef(false);
+  const authSet = !!item.auth && item.auth.kind !== "none" && item.auth.kind !== "inherit";
+
+  useEffect(() => {
+    if (!renaming) return;
+    setDraft(item.name);
+    const raf = requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [renaming, item.name]);
+  useEffect(() => () => void (delTimer.current && clearTimeout(delTimer.current)), []);
+
+  const commitRename = async () => {
+    if (committing.current) return; // Enter + blur can both fire
+    committing.current = true;
+    try {
+      const name = draft.trim();
+      if (name && name !== item.name) await renameItem(collectionId, item.id, name);
+      setRenaming(false);
+    } finally {
+      committing.current = false;
+    }
+  };
+
+  // Two-step delete: first click arms (turns red), second within 3s confirms.
+  const onDelete = () => {
+    if (!confirmDel) {
+      setConfirmDel(true);
+      delTimer.current = setTimeout(() => setConfirmDel(false), 3000);
+      return;
+    }
+    if (delTimer.current) clearTimeout(delTimer.current);
+    void deleteItem(collectionId, item.id);
+  };
+
+  const RowActions = (
+    <>
+      {isFolder && (
+        <IconButton
+          onClick={() => setAuthOpen(true)}
+          title={authSet ? `Folder auth: ${item.auth!.kind}` : "Set folder auth"}
+          className={cx(authSet ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
+        >
+          <KeyRound size={12} className={authSet ? "text-indigo-400" : undefined} />
+        </IconButton>
+      )}
+      <IconButton onClick={() => setRenaming(true)} title="Rename" className="opacity-0 group-hover:opacity-100">
+        <Pencil size={12} />
+      </IconButton>
+      <IconButton
+        onClick={() => duplicateItem(collectionId, item.id)}
+        title="Duplicate"
+        className="opacity-0 group-hover:opacity-100"
+      >
+        <Copy size={12} />
+      </IconButton>
+      <IconButton
+        onClick={onDelete}
+        onMouseLeave={() => confirmDel && (clearTimeout(delTimer.current!), setConfirmDel(false))}
+        title={confirmDel ? "Click again to delete" : isFolder ? "Delete folder and its contents" : "Delete request"}
+        className={cx("mr-1", confirmDel ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
+      >
+        <Trash2 size={12} className={confirmDel ? "text-rose-500" : undefined} />
+      </IconButton>
+    </>
+  );
+
+  // Inline rename field (shared by folders and requests).
+  if (renaming) {
+    return (
+      <div style={pad} className="flex items-center gap-1.5 py-1 pr-2">
+        {isFolder ? (
+          <Folder size={13} className="shrink-0 text-slate-400" />
+        ) : (
+          <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(item.request?.method ?? "GET"))}>
+            {item.request?.method ?? "GET"}
+          </span>
+        )}
+        <input
+          ref={inputRef}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commitRename();
+            else if (e.key === "Escape") setRenaming(false);
+          }}
+          onBlur={commitRename}
+          className="min-w-0 flex-1 rounded border border-indigo-400 bg-transparent px-1 py-0.5 text-xs text-slate-700 outline-none dark:text-slate-200"
+        />
+      </div>
+    );
+  }
+
+  if (isFolder) {
     return (
       <div>
-        <button
-          onClick={() => setOpen((o) => !o)}
-          style={pad}
-          className="flex w-full items-center gap-1.5 py-1.5 pr-2 text-left transition hover:bg-slate-100 dark:hover:bg-white/[0.03]"
-        >
-          {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <Folder size={13} className="shrink-0 text-slate-400" />
-          <span className="truncate text-xs text-slate-600 dark:text-slate-300">{item.name}</span>
-          <span className="ml-1 text-[10px] text-slate-400">{countRequests(item.children ?? [])}</span>
-        </button>
+        <div className="group flex items-center">
+          <button
+            onClick={() => setOpen((o) => !o)}
+            onDoubleClick={() => setRenaming(true)}
+            style={pad}
+            className="flex min-w-0 flex-1 items-center gap-1.5 py-1.5 pr-2 text-left transition hover:bg-slate-100 dark:hover:bg-white/[0.03]"
+            title="Double-click to rename"
+          >
+            {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <Folder size={13} className="shrink-0 text-slate-400" />
+            <span className="truncate text-xs text-slate-600 dark:text-slate-300">{item.name}</span>
+            <span className="ml-1 text-[10px] text-slate-400">{countRequests(item.children ?? [])}</span>
+          </button>
+          {RowActions}
+        </div>
+        {authOpen && (
+          <AuthModal
+            title={`Folder auth — ${item.name}`}
+            initial={item.auth}
+            onSave={(auth) => setItemAuth(collectionId, item.id, auth)}
+            onClose={() => setAuthOpen(false)}
+          />
+        )}
         {isOpen &&
           (item.children ?? []).map((child) => (
             <ItemRow
@@ -404,23 +525,27 @@ function ItemRow({
   }
 
   return (
-    <button
-      onClick={() =>
-        item.request &&
-        loadCollectionRequest(
-          { collectionId, itemId: item.id, itemName: item.name, collectionName },
-          item.request,
-        )
-      }
-      style={pad}
-      className="flex w-full items-center gap-2 py-1.5 pr-2 text-left transition hover:bg-slate-100 dark:hover:bg-white/[0.03]"
-      title={item.request?.url}
-    >
-      <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(item.request?.method ?? "GET"))}>
-        {item.request?.method ?? "GET"}
-      </span>
-      <span className="truncate text-xs text-slate-600 dark:text-slate-300">{item.name}</span>
-    </button>
+    <div className="group flex items-center">
+      <button
+        onClick={() =>
+          item.request &&
+          loadCollectionRequest(
+            { collectionId, itemId: item.id, itemName: item.name, collectionName },
+            item.request,
+          )
+        }
+        onDoubleClick={() => setRenaming(true)}
+        style={pad}
+        className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-2 text-left transition hover:bg-slate-100 dark:hover:bg-white/[0.03]"
+        title={item.request?.url}
+      >
+        <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(item.request?.method ?? "GET"))}>
+          {item.request?.method ?? "GET"}
+        </span>
+        <span className="truncate text-xs text-slate-600 dark:text-slate-300">{item.name}</span>
+      </button>
+      {RowActions}
+    </div>
   );
 }
 
