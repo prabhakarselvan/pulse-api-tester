@@ -1,5 +1,7 @@
-import { useMemo, useState } from "react";
-import { AlertTriangle, Check, Copy, Download, Radio } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { AlertTriangle, Check, Copy, Download, Radio, Search } from "lucide-react";
+import { openSearchPanel } from "@codemirror/search";
+import type { EditorView } from "@codemirror/view";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "../lib/api";
 import { useStore, type ResponseTab, type BodyView } from "../store";
@@ -192,6 +194,14 @@ function ResponseBody({ res }: { res: HttpResponse }) {
   const setBodyView = useStore((s) => s.setBodyView);
   const lang = detectLang(res.contentType);
   const isImage = isImageType(res.contentType);
+  const viewRef = useRef<EditorView | null>(null);
+  const openFind = () => {
+    const v = viewRef.current;
+    if (v) {
+      openSearchPanel(v);
+      v.focus();
+    }
+  };
 
   const views: SegOption<BodyView>[] = [
     { value: "pretty", label: "Pretty" },
@@ -227,9 +237,24 @@ function ResponseBody({ res }: { res: HttpResponse }) {
   );
 
   return (
-    <div className="flex h-full flex-col gap-2 px-3 pb-3">
+    <div
+      className="flex h-full flex-col gap-2 px-3 pb-3"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "f" && viewRef.current) {
+          e.preventDefault();
+          openFind();
+        }
+      }}
+    >
       {fault && <SoapFaultBanner fault={fault} />}
-      <Segmented options={views} value={effectiveView} onChange={setBodyView} />
+      <div className="flex items-center justify-between gap-2">
+        <Segmented options={views} value={effectiveView} onChange={setBodyView} />
+        {(effectiveView === "pretty" || effectiveView === "raw") && !empty && (
+          <IconButton onClick={openFind} aria-label="Find in body" title="Find in response (⌘F)">
+            <Search size={14} />
+          </IconButton>
+        )}
+      </div>
       <div className="min-h-0 flex-1">
         {empty ? (
           <EmptyState title="Empty body" subtitle="The response had no body." />
@@ -241,6 +266,8 @@ function ResponseBody({ res }: { res: HttpResponse }) {
           <Panel className="h-full overflow-hidden">
             <CodeEditor
               readOnly
+              searchable
+              onView={(v) => (viewRef.current = v)}
               value={prettyBody}
               lang={effectiveView === "pretty" ? lang : "text"}
             />

@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import CodeMirror from "@uiw/react-codemirror";
-import { EditorView } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
+import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { json } from "@codemirror/lang-json";
 import { html } from "@codemirror/lang-html";
 import { xml } from "@codemirror/lang-xml";
@@ -31,6 +32,8 @@ export function CodeEditor({
   readOnly = false,
   placeholder,
   wrap = true,
+  searchable = false,
+  onView,
 }: {
   value: string;
   onChange?: (v: string) => void;
@@ -38,13 +41,20 @@ export function CodeEditor({
   readOnly?: boolean;
   placeholder?: string;
   wrap?: boolean;
+  /** Enable find-in-text (Cmd/Ctrl+F). Keeps the editor focusable when readOnly. */
+  searchable?: boolean;
+  /** Receive the underlying EditorView (e.g. to open the search panel). */
+  onView?: (view: EditorView) => void;
 }) {
   const theme = useStore((s) => s.theme);
   const extensions = useMemo(() => {
     const ext = langExtensions(lang);
     if (wrap) ext.push(EditorView.lineWrapping);
+    if (searchable) {
+      ext.push(search({ top: true }), highlightSelectionMatches(), keymap.of(searchKeymap));
+    }
     return ext;
-  }, [lang, wrap]);
+  }, [lang, wrap, searchable]);
 
   return (
     <CodeMirror
@@ -52,7 +62,9 @@ export function CodeEditor({
       onChange={onChange}
       theme={theme}
       readOnly={readOnly}
-      editable={!readOnly}
+      // A searchable read-only view must stay focusable so Cmd/Ctrl+F reaches it.
+      editable={!readOnly || searchable}
+      onCreateEditor={onView}
       placeholder={placeholder}
       extensions={extensions}
       height="100%"
