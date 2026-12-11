@@ -6,7 +6,8 @@ import { methodColor } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
 import { oauth2Token } from "../lib/api";
 import { inheritedAuthSource } from "../lib/authResolve";
-import { undefinedVars } from "../lib/vars";
+import { DYNAMIC_VARS, undefinedVars } from "../lib/vars";
+import { VarAutocomplete } from "./VarAutocomplete";
 import { BodyEditor } from "./BodyEditor";
 import { ScriptsTab } from "./ScriptsTab";
 import {
@@ -50,12 +51,19 @@ export function RequestPanel() {
   const activeEnvId = useStore((s) => s.activeEnvId);
   const scriptVars = useStore((s) => s.scriptVars);
   const activeEnv = envs.find((e) => e.id === activeEnvId);
-  const undef = useMemo(() => {
+  const varMap = useMemo(() => {
     const map: Record<string, string> = {};
     if (activeEnv) for (const v of activeEnv.variables) if (v.enabled && v.key) map[v.key] = v.value;
     Object.assign(map, scriptVars);
-    return undefinedVars(request, map);
-  }, [request, activeEnv, scriptVars]);
+    return map;
+  }, [activeEnv, scriptVars]);
+  const undef = useMemo(() => undefinedVars(request, varMap), [request, varMap]);
+  // Names offered by the URL `{{…}}` autocomplete: env/script vars + dynamics.
+  const varSuggestions = useMemo(() => {
+    const names = new Set<string>(Object.keys(varMap));
+    for (const d of DYNAMIC_VARS) names.add(d);
+    return [...names].sort();
+  }, [varMap]);
 
   const modeOptions: SegOption<typeof requestMode>[] = [
     { value: "http", label: "HTTP" },
@@ -156,12 +164,11 @@ export function RequestPanel() {
               {requestMode}
             </span>
           )}
-          <input
+          <VarAutocomplete
             value={request.url}
-            onChange={(e) => patch({ url: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") primaryAction();
-            }}
+            onValueChange={(url) => patch({ url })}
+            onEnter={primaryAction}
+            suggestions={varSuggestions}
             placeholder={
               requestMode === "ws"
                 ? "wss://echo.websocket.org"
@@ -169,8 +176,9 @@ export function RequestPanel() {
                   ? "https://api.example.com/events"
                   : "https://api.example.com/endpoint"
             }
-            className="no-drag min-w-0 flex-1 bg-transparent px-3 py-2 font-mono text-sm text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-500"
+            className="no-drag w-full bg-transparent px-3 py-2 font-mono text-sm text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-500"
             spellCheck={false}
+            ariaLabel="Request URL"
           />
         </div>
         {isHttp ? (
