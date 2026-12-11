@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ClipboardPaste, Code2, FilePlus, Radio, Save, Send } from "lucide-react";
 import { useStore, type BuilderTab } from "../store";
-import type { Auth } from "../lib/types";
+import type { Auth, SavedEnvironment } from "../lib/types";
 import { methodColor } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
 import { oauth2Token } from "../lib/api";
@@ -207,24 +207,7 @@ export function RequestPanel() {
       </div>
 
       {/* Undefined-variable hint: the most common reason a request "doesn't work". */}
-      {undef.length > 0 && (
-        <div className="-mt-1 flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-400/25 dark:bg-amber-400/[0.07] dark:text-amber-200/90">
-          <AlertTriangle size={13} className="mt-px shrink-0" />
-          <div className="min-w-0">
-            {activeEnv ? (
-              <>
-                Not defined in <span className="font-semibold">{activeEnv.name}</span>:{" "}
-              </>
-            ) : (
-              <>No environment selected — pick one in the top bar. Unresolved: </>
-            )}
-            <span className="font-mono">
-              {undef.slice(0, 6).map((n) => `{{${n}}}`).join("  ")}
-              {undef.length > 6 ? `  +${undef.length - 6} more` : ""}
-            </span>
-          </div>
-        </div>
-      )}
+      {undef.length > 0 && <UndefinedVarBar names={undef} activeEnv={activeEnv} />}
 
       {/* Builder tabs + request options */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -689,6 +672,94 @@ function Field({
         {label}
       </label>
       <div className="flex-1">{children}</div>
+    </div>
+  );
+}
+
+/** The amber "undefined variable" bar. When an environment is active, each
+ *  missing `{{var}}` is a button that defines it inline — fix it and keep
+ *  testing without opening the environment editor. */
+function UndefinedVarBar({ names, activeEnv }: { names: string[]; activeEnv?: SavedEnvironment }) {
+  const upsertEnv = useStore((s) => s.upsertEnv);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [val, setVal] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (editing) {
+      setVal("");
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [editing]);
+
+  const save = async () => {
+    if (!activeEnv || !editing) return;
+    const vars = activeEnv.variables.slice();
+    const idx = vars.findIndex((v) => v.key === editing);
+    if (idx >= 0) vars[idx] = { ...vars[idx], value: val, enabled: true };
+    else vars.push({ enabled: true, key: editing, value: val });
+    await upsertEnv({ ...activeEnv, variables: vars });
+    setEditing(null);
+  };
+
+  return (
+    <div className="-mt-1 flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-400/25 dark:bg-amber-400/[0.07] dark:text-amber-200/90">
+      <AlertTriangle size={13} className="mt-px shrink-0" />
+      {editing ? (
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="shrink-0 font-mono">{`{{${editing}}}`} =</span>
+          <input
+            ref={inputRef}
+            value={val}
+            onChange={(e) => setVal(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") save();
+              else if (e.key === "Escape") setEditing(null);
+            }}
+            placeholder="value"
+            className="min-w-0 flex-1 rounded border border-amber-400/60 bg-white/70 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 outline-none dark:bg-black/20 dark:text-slate-100"
+          />
+          <button
+            onClick={save}
+            className="shrink-0 rounded bg-amber-500/90 px-2 py-0.5 font-medium text-white hover:bg-amber-500"
+          >
+            Save
+          </button>
+          <button
+            onClick={() => setEditing(null)}
+            className="shrink-0 px-1 text-amber-700/70 hover:text-amber-900 dark:text-amber-200/70"
+          >
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <div className="min-w-0">
+          {activeEnv ? (
+            <>
+              Not defined in <span className="font-semibold">{activeEnv.name}</span>
+              <span className="text-amber-700/70 dark:text-amber-200/60"> — click to set: </span>
+            </>
+          ) : (
+            <>No environment selected — pick one in the top bar. Unresolved: </>
+          )}
+          <span className="inline-flex flex-wrap gap-1 align-middle">
+            {names.slice(0, 8).map((n) =>
+              activeEnv ? (
+                <button
+                  key={n}
+                  onClick={() => setEditing(n)}
+                  title={`Define ${n} in ${activeEnv.name}`}
+                  className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono underline-offset-2 hover:bg-amber-500/25 hover:underline"
+                >
+                  {`{{${n}}}`}
+                </button>
+              ) : (
+                <span key={n} className="font-mono">{`{{${n}}}`}</span>
+              ),
+            )}
+            {names.length > 8 && <span className="opacity-70">+{names.length - 8} more</span>}
+          </span>
+        </div>
+      )}
     </div>
   );
 }
