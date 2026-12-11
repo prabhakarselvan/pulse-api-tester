@@ -477,15 +477,102 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
 
 // --- {{variable}} substitution ---------------------------------------------
 
-/// Replace every `{{key}}` occurrence in `s` with its value.
+/// Resolve a Postman-style dynamic variable (name begins with `$`) to a fresh
+/// value. Returns `None` for an unsupported name so the token is left intact
+/// (and the UI's "undefined variable" hint stays honest about it).
+///
+/// Keep this set in sync with `DYNAMIC_VARS` in `src/lib/vars.ts`.
+fn dynamic_var(name: &str) -> Option<String> {
+    match name {
+        // A fresh UUID v4 — idempotency keys, correlation ids, nonces.
+        "$guid" | "$randomUUID" => Some(uuid::Uuid::new_v4().to_string()),
+        // Seconds since the Unix epoch.
+        "$timestamp" => Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .to_string(),
+        ),
+        // ISO-8601 UTC, matching Postman's millisecond `.000Z` shape.
+        "$isoTimestamp" => Some(iso8601_now()),
+        // Random integer in [0, 1000], like Postman. Entropy from a v4 UUID so
+        // we need no `rand` crate (crate downloads are blocked on this network).
+        "$randomInt" => {
+            let b = *uuid::Uuid::new_v4().as_bytes();
+            let n = u16::from_le_bytes([b[0], b[1]]) as u32;
+            Some((n % 1001).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Current UTC time as `YYYY-MM-DDTHH:MM:SS.000Z` without pulling in `chrono`.
+fn iso8601_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000Z")
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's civil algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as i64; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m as u32, d)
+}
+
+/// Replace every `{{key}}` occurrence in `s` with its value. Unknown names are
+/// left untouched (so `{{missing}}` stays visible), and `{{$dynamic}}` names are
+/// generated on the fly.
 fn apply_vars(s: &str, vars: &HashMap<String, String>) -> String {
     if !s.contains("{{") {
         return s.to_string();
     }
-    let mut out = s.to_string();
-    for (k, v) in vars {
-        out = out.replace(&format!("{{{{{k}}}}}"), v);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            // No closing braces — copy the remainder verbatim and stop.
+            out.push_str("{{");
+            out.push_str(after);
+            return out;
+        };
+        let key = &after[..close];
+        let tail = &after[close + 2..];
+        let resolved = if key.starts_with('$') {
+            dynamic_var(key)
+        } else if !key.is_empty() && !key.contains("{{") {
+            vars.get(key).cloned()
+        } else {
+            None
+        };
+        match resolved {
+            Some(v) => out.push_str(&v),
+            None => {
+                // Leave the literal `{{key}}` so unresolved refs stay visible.
+                out.push_str("{{");
+                out.push_str(key);
+                out.push_str("}}");
+            }
+        }
+        rest = tail;
     }
+    out.push_str(rest);
     out
 }
 
@@ -571,5 +658,52 @@ mod tests {
     fn leaves_unknown_placeholders_untouched() {
         let vars = HashMap::new();
         assert_eq!(apply_vars("{{missing}}/x", &vars), "{{missing}}/x");
+    }
+
+    #[test]
+    fn resolves_multiple_and_keeps_surrounding_text() {
+        let mut vars = HashMap::new();
+        vars.insert("a".to_string(), "1".to_string());
+        vars.insert("b".to_string(), "2".to_string());
+        assert_eq!(apply_vars("x={{a}}&y={{b}}&z={{c}}", &vars), "x=1&y=2&z={{c}}");
+        // UTF-8 before/after a token must survive intact.
+        assert_eq!(apply_vars("café/{{a}}/£", &vars), "café/1/£");
+        // Unterminated braces are copied verbatim, not dropped.
+        assert_eq!(apply_vars("{{a}}/{{open", &vars), "1/{{open");
+    }
+
+    #[test]
+    fn dynamic_guid_is_a_uuid() {
+        let vars = HashMap::new();
+        let out = apply_vars("id={{$guid}}", &vars);
+        let id = out.strip_prefix("id=").unwrap();
+        assert_eq!(id.len(), 36, "uuid v4 string is 36 chars: {id}");
+        assert_eq!(id.matches('-').count(), 4);
+        // Two occurrences resolve independently (fresh each time).
+        let two = apply_vars("{{$guid}}|{{$randomUUID}}", &vars);
+        let parts: Vec<&str> = two.split('|').collect();
+        assert_ne!(parts[0], parts[1]);
+    }
+
+    #[test]
+    fn dynamic_timestamp_and_int() {
+        let vars = HashMap::new();
+        let ts = apply_vars("{{$timestamp}}", &vars);
+        assert!(ts.chars().all(|c| c.is_ascii_digit()) && ts.len() >= 10, "ts={ts}");
+        let iso = apply_vars("{{$isoTimestamp}}", &vars);
+        assert!(iso.ends_with(".000Z") && iso.contains('T') && iso.len() == 24, "iso={iso}");
+        for _ in 0..50 {
+            let n: u32 = apply_vars("{{$randomInt}}", &vars).parse().unwrap();
+            assert!(n <= 1000, "randomInt out of range: {n}");
+        }
+        // An unsupported dynamic name stays literal (honest "undefined" signal).
+        assert_eq!(apply_vars("{{$randomEmail}}", &vars), "{{$randomEmail}}");
+    }
+
+    #[test]
+    fn iso_civil_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(18_993), (2022, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1)); // leap-year boundary
     }
 }

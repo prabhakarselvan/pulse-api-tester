@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, ClipboardPaste, Code2, FilePlus, Radio, Save, Send } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Check, ClipboardPaste, Code2, FilePlus, Radio, Save, Send } from "lucide-react";
 import { useStore, type BuilderTab } from "../store";
 import type { Auth } from "../lib/types";
 import { methodColor } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
 import { oauth2Token } from "../lib/api";
 import { inheritedAuthSource } from "../lib/authResolve";
+import { undefinedVars } from "../lib/vars";
 import { BodyEditor } from "./BodyEditor";
 import { ScriptsTab } from "./ScriptsTab";
 import {
@@ -42,6 +43,19 @@ export function RequestPanel() {
   const rtOwned = useStore((s) => s.rt.ownerTabId === s.activeTabId);
   const isHttp = requestMode === "http";
   const rtLive = rtOwned && (rtStatus === "open" || rtStatus === "connecting");
+
+  // Which `{{variables}}` in this request won't resolve on send — so the user
+  // isn't surprised by a literal `{{baseUrl}}` going out over the wire.
+  const envs = useStore((s) => s.envs);
+  const activeEnvId = useStore((s) => s.activeEnvId);
+  const scriptVars = useStore((s) => s.scriptVars);
+  const activeEnv = envs.find((e) => e.id === activeEnvId);
+  const undef = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (activeEnv) for (const v of activeEnv.variables) if (v.enabled && v.key) map[v.key] = v.value;
+    Object.assign(map, scriptVars);
+    return undefinedVars(request, map);
+  }, [request, activeEnv, scriptVars]);
 
   const modeOptions: SegOption<typeof requestMode>[] = [
     { value: "http", label: "HTTP" },
@@ -191,6 +205,26 @@ export function RequestPanel() {
           </Button>
         )}
       </div>
+
+      {/* Undefined-variable hint: the most common reason a request "doesn't work". */}
+      {undef.length > 0 && (
+        <div className="-mt-1 flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800 dark:border-amber-400/25 dark:bg-amber-400/[0.07] dark:text-amber-200/90">
+          <AlertTriangle size={13} className="mt-px shrink-0" />
+          <div className="min-w-0">
+            {activeEnv ? (
+              <>
+                Not defined in <span className="font-semibold">{activeEnv.name}</span>:{" "}
+              </>
+            ) : (
+              <>No environment selected — pick one in the top bar. Unresolved: </>
+            )}
+            <span className="font-mono">
+              {undef.slice(0, 6).map((n) => `{{${n}}}`).join("  ")}
+              {undef.length > 6 ? `  +${undef.length - 6} more` : ""}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Builder tabs + request options */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -701,6 +735,21 @@ function SaveControl() {
     setMsg(null);
     setOpen(true);
   };
+
+  // Cmd/Ctrl+S opens this same Save dialog (muscle memory from Postman). Use a
+  // ref so the one window listener always calls the latest closure.
+  const openRef = useRef(openDialog);
+  openRef.current = openDialog;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        openRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const run = async (fn: () => Promise<void>, ok: string) => {
     if (busy) return;
