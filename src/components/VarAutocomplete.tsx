@@ -1,5 +1,8 @@
-import { useRef, useState } from "react";
-import { cx } from "./ui";
+import { useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+
+// Local to avoid an import cycle (ui.tsx uses this component).
+const cx = (...xs: (string | false | null | undefined)[]) => xs.filter(Boolean).join(" ");
 
 /** A single-line text input with `{{variable}}` autocomplete. When the caret is
  *  inside an open `{{…` token, a dropdown offers matching variable names; Enter
@@ -32,6 +35,25 @@ export function VarAutocomplete({
   // Set when the user dismisses with Escape; cleared on the next edit so the
   // dropdown stays closed until they actually type again.
   const dismissed = useRef(false);
+  // The dropdown is portaled to <body> (position:fixed) so it's never clipped
+  // by an ancestor's overflow:hidden (e.g. the key/value editor's rounded box).
+  const [rect, setRect] = useState<{ left: number; top: number; width: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const update = () => {
+      const el = ref.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      setRect({ left: r.left, top: r.bottom + 4, width: Math.max(r.width, 200) });
+    };
+    update();
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
+    return () => {
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
+    };
+  }, [open, value]);
 
   // Is the caret inside an unterminated `{{…` token? If so, offer matches.
   const compute = () => {
@@ -125,9 +147,14 @@ export function VarAutocomplete({
         aria-label={ariaLabel}
         autoComplete="off"
       />
-      {open && (
-        <ul className="absolute left-0 top-full z-30 mt-1 max-h-56 w-72 overflow-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-white/10 dark:bg-[#141922]">
-          {matches.map((m, i) => (
+      {open &&
+        rect &&
+        createPortal(
+          <ul
+            style={{ position: "fixed", left: rect.left, top: rect.top, width: rect.width }}
+            className="z-50 max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-white/10 dark:bg-[#141922]"
+          >
+            {matches.map((m, i) => (
             <li key={m}>
               <button
                 type="button"
@@ -148,9 +175,10 @@ export function VarAutocomplete({
                 <span className="text-slate-400">{"}}"}</span>
               </button>
             </li>
-          ))}
-        </ul>
-      )}
+            ))}
+          </ul>,
+          document.body,
+        )}
     </div>
   );
 }

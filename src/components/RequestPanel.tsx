@@ -232,6 +232,7 @@ export function RequestPanel() {
             keyPlaceholder="param"
             valuePlaceholder="value"
             bulkEdit
+            varSuggestions={varSuggestions}
           />
         )}
         {builderTab === "headers" && (
@@ -241,6 +242,7 @@ export function RequestPanel() {
             keyPlaceholder="Header-Name"
             valuePlaceholder="value"
             bulkEdit
+            varSuggestions={varSuggestions}
           />
         )}
         {builderTab === "auth" && <RequestAuthEditor />}

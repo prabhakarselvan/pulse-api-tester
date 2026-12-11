@@ -3,6 +3,7 @@ import clsx from "clsx";
 import { Plus, Trash2 } from "lucide-react";
 import type { KeyValue } from "../lib/types";
 import { emptyKV } from "../lib/samples";
+import { VarAutocomplete } from "./VarAutocomplete";
 
 export const cx = clsx;
 
@@ -245,6 +246,7 @@ export function KeyValueEditor({
   keyPlaceholder = "Key",
   valuePlaceholder = "Value",
   bulkEdit = false,
+  varSuggestions,
 }: {
   items: KeyValue[];
   onChange: (items: KeyValue[]) => void;
@@ -252,6 +254,8 @@ export function KeyValueEditor({
   valuePlaceholder?: string;
   /** Offer a Postman-style "Bulk edit" toggle (paste key:value lines). */
   bulkEdit?: boolean;
+  /** When set, value cells get `{{variable}}` autocomplete from these names. */
+  varSuggestions?: string[];
 }) {
   const [bulk, setBulk] = useState(false);
   const [draft, setDraft] = useState("");
@@ -338,12 +342,24 @@ export function KeyValueEditor({
               className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
             />
             <span className="text-slate-300 dark:text-slate-700">:</span>
-            <input
-              value={row.value}
-              placeholder={valuePlaceholder}
-              onChange={(e) => update(i, { value: e.target.value })}
-              className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
-            />
+            {varSuggestions ? (
+              <VarAutocomplete
+                value={row.value}
+                onValueChange={(value) => update(i, { value })}
+                suggestions={varSuggestions}
+                placeholder={valuePlaceholder}
+                ariaLabel={valuePlaceholder}
+                spellCheck={false}
+                className="no-drag w-full bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
+              />
+            ) : (
+              <input
+                value={row.value}
+                placeholder={valuePlaceholder}
+                onChange={(e) => update(i, { value: e.target.value })}
+                className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
+              />
+            )}
             {!isBlank ? (
               <IconButton onClick={() => remove(i)} aria-label="Remove">
                 <Trash2 size={13} />
