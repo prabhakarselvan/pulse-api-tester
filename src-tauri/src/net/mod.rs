@@ -7,6 +7,7 @@ pub mod cookies;
 pub mod digest;
 pub mod dns;
 pub mod realtime;
+pub mod sigv4;
 pub mod stream;
 pub mod tls;
 

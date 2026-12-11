@@ -1061,6 +1061,61 @@ fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
     }
 
     apply_auth(&req.auth, &mut headers);
+
+    // AWS SigV4 needs the method, URL and body — which apply_auth never sees —
+    // so it's signed here where they're all in scope.
+    if req.auth.kind == "awsv4" && !req.auth.aws_access_key.is_empty() {
+        let url = build_url(req)?;
+        let host = match url.port() {
+            Some(p) => format!("{}:{}", url.host_str().unwrap_or_default(), p),
+            None => url.host_str().unwrap_or_default().to_string(),
+        };
+        let mut method = req.method.trim().to_uppercase();
+        if method.is_empty() {
+            method = "GET".into();
+        }
+        let query_pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let amz_date = crate::net::sigv4::amz_now();
+        let region = if req.auth.aws_region.trim().is_empty() {
+            "us-east-1"
+        } else {
+            req.auth.aws_region.trim()
+        };
+        let service = if req.auth.aws_service.trim().is_empty() {
+            "execute-api"
+        } else {
+            req.auth.aws_service.trim()
+        };
+        let out = crate::net::sigv4::sign(&crate::net::sigv4::SigV4Input {
+            method: &method,
+            host: &host,
+            path: url.path(),
+            query_pairs,
+            body: body.as_ref(),
+            access_key: req.auth.aws_access_key.trim(),
+            secret_key: req.auth.aws_secret_key.trim(),
+            session_token: (!req.auth.aws_session_token.trim().is_empty())
+                .then_some(req.auth.aws_session_token.trim()),
+            region,
+            service,
+            amz_date: &amz_date,
+        });
+        // Drop any prior signing headers so a re-send doesn't stack them.
+        headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("x-amz-date")
+                && !k.eq_ignore_ascii_case("x-amz-security-token")
+        });
+        headers.push(("X-Amz-Date".into(), out.amz_date));
+        if let Some(tok) = out.security_token {
+            headers.push(("X-Amz-Security-Token".into(), tok));
+        }
+        headers.push(("Authorization".into(), out.authorization));
+    }
+
     Ok(Prepared { headers, body })
 }
 

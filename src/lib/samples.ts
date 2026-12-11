@@ -40,6 +40,11 @@ export const defaultAuth = (): Auth => ({
   clientAuth: "body",
   accessToken: "",
   tokenPrefix: "Bearer",
+  awsAccessKey: "",
+  awsSecretKey: "",
+  awsRegion: "",
+  awsService: "",
+  awsSessionToken: "",
 });
 
 export function defaultRequest(): HttpRequest {

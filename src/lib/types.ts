@@ -43,6 +43,7 @@ export type AuthKind =
   | "apikey"
   | "oauth2"
   | "digest"
+  | "awsv4"
   | "inherit";
 
 export interface Auth {
@@ -67,6 +68,12 @@ export interface Auth {
   accessToken: string;
   /** Header prefix for the access token (default "Bearer"). */
   tokenPrefix: string;
+  // --- AWS Signature v4 ---
+  awsAccessKey: string;
+  awsSecretKey: string;
+  awsRegion: string;
+  awsService: string;
+  awsSessionToken: string;
 }
 
 export interface HttpRequest {

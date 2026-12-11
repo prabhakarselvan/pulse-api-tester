@@ -149,6 +149,19 @@ pub struct Auth {
     /// Header prefix for the access token (default "Bearer").
     #[serde(default)]
     pub token_prefix: String,
+
+    // --- AWS Signature v4 ---
+    #[serde(default)]
+    pub aws_access_key: String,
+    #[serde(default)]
+    pub aws_secret_key: String,
+    #[serde(default)]
+    pub aws_region: String,
+    #[serde(default)]
+    pub aws_service: String,
+    /// Optional STS session token.
+    #[serde(default)]
+    pub aws_session_token: String,
 }
 
 impl Default for Auth {
@@ -170,6 +183,11 @@ impl Default for Auth {
             client_auth: "body".into(),
             access_token: String::new(),
             token_prefix: "Bearer".into(),
+            aws_access_key: String::new(),
+            aws_secret_key: String::new(),
+            aws_region: String::new(),
+            aws_service: String::new(),
+            aws_session_token: String::new(),
         }
     }
 }

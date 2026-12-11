@@ -460,6 +460,7 @@ export function AuthEditor({
           <option value="apikey">API Key</option>
           <option value="oauth2">OAuth 2.0</option>
           <option value="digest">Digest Auth</option>
+          <option value="awsv4">AWS Signature</option>
         </Select>
       </Field>
 
@@ -503,6 +504,57 @@ export function AuthEditor({
               server’s challenge (MD5 / SHA-256) automatically.
             </p>
           )}
+        </>
+      )}
+
+      {auth.kind === "awsv4" && (
+        <>
+          <Field label="Access Key ID">
+            <TextInput
+              value={auth.awsAccessKey}
+              onChange={(e) => setAuth({ awsAccessKey: e.target.value })}
+              placeholder="AKIA…"
+              className="font-mono"
+            />
+          </Field>
+          <Field label="Secret Access Key">
+            <TextInput
+              type="password"
+              value={auth.awsSecretKey}
+              onChange={(e) => setAuth({ awsSecretKey: e.target.value })}
+              className="font-mono"
+            />
+          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Region">
+              <TextInput
+                value={auth.awsRegion}
+                onChange={(e) => setAuth({ awsRegion: e.target.value })}
+                placeholder="us-east-1"
+                className="font-mono"
+              />
+            </Field>
+            <Field label="Service">
+              <TextInput
+                value={auth.awsService}
+                onChange={(e) => setAuth({ awsService: e.target.value })}
+                placeholder="execute-api"
+                className="font-mono"
+              />
+            </Field>
+          </div>
+          <Field label="Session Token (optional)">
+            <TextInput
+              value={auth.awsSessionToken}
+              onChange={(e) => setAuth({ awsSessionToken: e.target.value })}
+              placeholder="for temporary STS credentials"
+              className="font-mono"
+            />
+          </Field>
+          <p className="text-xs text-slate-400 dark:text-slate-500">
+            Signs each request with AWS Signature v4 (host + x-amz-date). Region
+            defaults to us-east-1 and service to execute-api (API Gateway).
+          </p>
         </>
       )}
 

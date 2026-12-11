@@ -51,6 +51,16 @@ function authRefs(into: Set<string>, auth: Auth) {
         auth.accessToken,
       );
       break;
+    case "awsv4":
+      pushRefs(
+        into,
+        auth.awsAccessKey,
+        auth.awsSecretKey,
+        auth.awsRegion,
+        auth.awsService,
+        auth.awsSessionToken,
+      );
+      break;
     // "none" / "inherit": nothing of our own to resolve here.
   }
 }

@@ -86,8 +86,17 @@ function mapAuth(a: any): Auth {
       if (prefix) auth.tokenPrefix = prefix;
       break;
     }
+    case "awsv4": {
+      auth.kind = "awsv4";
+      auth.awsAccessKey = authVal(a.awsv4, "accessKey");
+      auth.awsSecretKey = authVal(a.awsv4, "secretKey");
+      auth.awsRegion = authVal(a.awsv4, "region");
+      auth.awsService = authVal(a.awsv4, "service");
+      auth.awsSessionToken = authVal(a.awsv4, "sessionToken");
+      break;
+    }
     default:
-      // oauth1 / hawk / ntlm / awsv4 / edgegrid aren't represented — leave "none".
+      // oauth1 / hawk / ntlm / edgegrid aren't represented — leave "none".
       break;
   }
   return auth;
