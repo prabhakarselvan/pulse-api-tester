@@ -3,6 +3,7 @@ import { useStore } from "../store";
 import { IconButton, cx } from "./ui";
 import { EnvControl } from "./EnvManager";
 import { CookieControl } from "./CookieManager";
+import { ShortcutsHelp } from "./ShortcutsHelp";
 import { titleBarLeftInset } from "../lib/platform";
 
 export function TitleBar() {
@@ -30,6 +31,7 @@ export function TitleBar() {
       <div className="no-drag ml-auto flex items-center gap-2">
         <EnvControl />
         <CookieControl />
+        <ShortcutsHelp />
         <IconButton
           onClick={toggleLayout}
           title={layout === "horizontal" ? "Move response to the bottom" : "Move response to the right"}
