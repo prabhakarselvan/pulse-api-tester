@@ -449,6 +449,11 @@ interface State {
   refreshCollections: () => Promise<void>;
   upsertCollection: (c: Collection) => Promise<Collection>;
   removeCollection: (id: string) => Promise<void>;
+  /** The most recent thing moved to the Trash (for an Undo link). */
+  lastTrashed: { id: string; name: string } | null;
+  clearLastTrashed: () => void;
+  /** Put a deleted thing back; returns a message for the user. */
+  restoreTrash: (id: string) => Promise<string>;
   addToCollection: (collectionId: string, name: string) => Promise<void>;
   /** Copy a whole collection (fresh ids), named "<name> copy". */
   duplicateCollection: (collectionId: string) => Promise<void>;
@@ -871,6 +876,16 @@ export const useStore = create<State>((set, get) => {
       i = next;
     }
     finish({ ok: failures.length === 0, latencyMs: 0, passed, failed, requests, failures: failures.slice(0, 20) });
+  };
+
+  /** Keep a deleted thing in the Trash (best effort: a failure never blocks the delete). */
+  const moveToTrash = async (kind: api.TrashEntry["kind"], name: string, payload: unknown, collectionId: string, collectionName: string, parentId: string) => {
+    try {
+      const id = await api.trashPut({ kind, name: name || "(unnamed)", collectionId, collectionName, parentId, payload: JSON.stringify(payload) });
+      set({ lastTrashed: { id, name: name || "(unnamed)" } });
+    } catch {
+      /* deleting still works without the trash */
+    }
   };
 
   // Dispatch a realtime stream event into the `rt` slice.
@@ -1964,8 +1979,62 @@ export const useStore = create<State>((set, get) => {
   },
 
   removeCollection: async (id) => {
+    const col = get().collections.find((c) => c.id === id);
+    if (col) await moveToTrash("collection", col.name, col, col.id, col.name, "");
     await api.deleteCollection(id);
     await get().refreshCollections();
+  },
+
+  lastTrashed: null,
+  clearLastTrashed: () => set({ lastTrashed: null }),
+  restoreTrash: async (id) => {
+    const e = await api.getTrash(id);
+    const obj = JSON.parse(e.payload ?? "null");
+    if (!obj || typeof obj !== "object") throw new Error("That item couldn't be read.");
+    const freshIds = (it: CollectionItem): CollectionItem => ({ ...it, id: crypto.randomUUID(), children: (it.children ?? []).map(freshIds) });
+    const allIds = (items: CollectionItem[], out = new Set<string>()) => {
+      for (const it of items) {
+        out.add(it.id);
+        if (it.children?.length) allIds(it.children, out);
+      }
+      return out;
+    };
+    let where = "";
+    if (e.kind === "collection") {
+      const col = obj as Collection;
+      const clash = get().collections.some((c) => c.id === col.id);
+      await get().upsertCollection(clash ? { ...col, id: "", name: `${col.name} (restored)` } : col);
+    } else if (e.kind === "folder" || e.kind === "request") {
+      let item = obj as CollectionItem;
+      const col = get().collections.find((c) => c.id === e.collectionId);
+      if (!col) {
+        const name = `${e.collectionName || "Restored items"} (restored)`;
+        await get().upsertCollection({ id: "", name, items: [item], createdAt: 0, updatedAt: 0 });
+        where = ` into a new collection “${name}”`;
+      } else {
+        if (allIds(col.items).has(item.id)) item = freshIds(item);
+        let placed = false;
+        const insert = (items: CollectionItem[]): CollectionItem[] =>
+          items.map((it) => {
+            if (it.id === e.parentId && it.kind === "folder") {
+              placed = true;
+              return { ...it, children: [...(it.children ?? []), item] };
+            }
+            return it.children?.length ? { ...it, children: insert(it.children) } : it;
+          });
+        let items = e.parentId ? insert(col.items) : col.items;
+        if (!placed) items = [...col.items, item];
+        await get().upsertCollection({ ...col, items });
+        where = ` to “${col.name}”${e.parentId && !placed ? " (its folder is gone, so at the top level)" : ""}`;
+      }
+    } else if (e.kind === "environment") {
+      const env = obj as SavedEnvironment;
+      const clash = get().envs.some((x) => x.id === env.id);
+      await get().upsertEnv(clash ? { ...env, id: "", name: `${env.name} (restored)` } : env);
+    }
+    await api.deleteTrash(id);
+    if (get().lastTrashed?.id === id) set({ lastTrashed: null });
+    return `Restored “${e.name}”${where}.`;
   },
 
   addToCollection: async (collectionId, name) => {
@@ -2175,19 +2244,23 @@ export const useStore = create<State>((set, get) => {
   deleteCollectionItem: async (collectionId, itemId) => {
     const col = get().collections.find((c) => c.id === collectionId);
     if (!col) return;
-    let removed = false;
-    const walk = (items: CollectionItem[]): CollectionItem[] =>
+    let removed: CollectionItem | null = null;
+    let parentId = "";
+    const walk = (items: CollectionItem[], parent: string): CollectionItem[] =>
       items
         .filter((it) => {
           if (it.id === itemId) {
-            removed = true;
+            removed = it;
+            parentId = parent;
             return false;
           }
           return true;
         })
-        .map((it) => (it.children?.length ? { ...it, children: walk(it.children) } : it));
-    const items = walk(col.items);
+        .map((it) => (it.children?.length ? { ...it, children: walk(it.children, it.id) } : it));
+    const items = walk(col.items, "");
     if (!removed) return;
+    const gone = removed as CollectionItem;
+    await moveToTrash(gone.kind === "folder" ? "folder" : "request", gone.name, gone, col.id, col.name, parentId);
     await get().upsertCollection({ ...col, items });
     // If the loaded request lived in what we deleted, detach it so Save doesn't
     // write back to a gone item.
@@ -2320,6 +2393,8 @@ export const useStore = create<State>((set, get) => {
   },
 
   removeEnv: async (id) => {
+    const env = get().envs.find((e) => e.id === id);
+    if (env) await moveToTrash("environment", env.name, env, "", "", "");
     await api.deleteEnv(id);
     if (get().activeEnvId === id) await get().setActiveEnvId(null);
     await get().refreshEnvs();

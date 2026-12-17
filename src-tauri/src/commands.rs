@@ -794,6 +794,43 @@ pub fn delete_collection(state: State<'_, Db>, id: String) -> Result<(), String>
     store::delete_collection(&conn, &id).map_err(|e| e.to_string())
 }
 
+/// Keep a deleted collection / folder / request / environment for restoring.
+#[tauri::command]
+pub fn trash_put(state: State<'_, Db>, mut entry: store::TrashEntry) -> Result<String, String> {
+    if !matches!(entry.kind.as_str(), "collection" | "folder" | "request" | "environment") {
+        return Err(format!("unknown trash kind {:?}", entry.kind));
+    }
+    if serde_json::from_str::<serde_json::Value>(&entry.payload).is_err() {
+        return Err("the deleted item isn't valid JSON".into());
+    }
+    entry.id = Uuid::new_v4().to_string();
+    entry.deleted_at = now_millis();
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::trash_put(&conn, &entry).map_err(|e| e.to_string())?;
+    Ok(entry.id)
+}
+
+#[tauri::command]
+pub fn list_trash(state: State<'_, Db>) -> Result<Vec<store::TrashEntry>, String> {
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::trash_list(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_trash(state: State<'_, Db>, id: String) -> Result<store::TrashEntry, String> {
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::trash_get(&conn, &id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "That item is no longer in the trash.".to_string())
+}
+
+/// Remove one entry for good, or empty the trash (`id` = null).
+#[tauri::command]
+pub fn delete_trash(state: State<'_, Db>, id: Option<String>) -> Result<usize, String> {
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::trash_delete(&conn, id.as_deref()).map_err(|e| e.to_string())
+}
+
 /// Read a UTF-8 text file from disk (used to load selected Postman export files).
 #[tauri::command]
 pub fn read_text_file(path: String) -> Result<String, String> {

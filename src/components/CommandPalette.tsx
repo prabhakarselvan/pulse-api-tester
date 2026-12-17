@@ -108,6 +108,16 @@ export function CommandPalette() {
       { id: "a:envs", group: "Actions", label: "Environments & globals…", run: () => setModal("envs") },
       { id: "a:keys", group: "Actions", label: "Keyboard shortcuts", keys: `${MOD}/`, run: fire(PALETTE_EVENTS.openShortcuts) },
       { id: "a:settings", group: "Actions", label: "Settings (certificates, proxy, limits)…", run: fire("pulse:open-settings") },
+      {
+        id: "a:trash",
+        group: "Actions",
+        label: "Trash — restore deleted items…",
+        // The Trash lives in the Collections sidebar; show it, then open.
+        run: () => {
+          st.setSidebarTab("collections");
+          setTimeout(fire("pulse:open-trash"), 60);
+        },
+      },
     ];
     for (const s of st.saved) {
       out.push({

@@ -171,6 +171,24 @@ export interface PerfResult {
 }
 export const perfRequest = (request: HttpRequest, variables?: Record<string, string>) =>
   invoke<PerfResult>("perf_request", { request, variables: variables ?? null });
+/** A deleted collection / folder / request / environment kept for 30 days. */
+export interface TrashEntry {
+  id: string;
+  kind: "collection" | "folder" | "request" | "environment";
+  name: string;
+  collectionId: string;
+  collectionName: string;
+  parentId: string;
+  /** JSON of the deleted object (only from getTrash). */
+  payload?: string;
+  deletedAt: number;
+  size: number;
+}
+export const trashPut = (entry: Omit<TrashEntry, "id" | "deletedAt" | "size">) => invoke<string>("trash_put", { entry });
+export const listTrash = () => invoke<TrashEntry[]>("list_trash");
+export const getTrash = (id: string) => invoke<TrashEntry>("get_trash", { id });
+/** Delete one entry for good, or empty the trash (no id). */
+export const deleteTrash = (id?: string) => invoke<number>("delete_trash", { id: id ?? null });
 /** A system notification (macOS Notification Center). */
 export const notify = (title: string, body: string) => invoke<void>("notify", { title, body });
 /** Small UI preferences kept in the app database (namespaced on the backend). */

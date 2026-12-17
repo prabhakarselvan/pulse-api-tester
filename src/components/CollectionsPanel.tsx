@@ -29,6 +29,7 @@ import { insertSnippet, SnippetMenu } from "./Snippets";
 import { DocsEditor } from "./Docs";
 import { ExampleList } from "./Examples";
 import { useSecretGuard } from "./SecretGuard";
+import { TrashButton, UndoDeleteBar } from "./Trash";
 import { redactCollection, redactEnvironment, redactVariables, scanCollection, scanEnvironment, scanVariables } from "../lib/secrets";
 import { collectionDocsHtml } from "../lib/docsExport";
 import { MockServerModal } from "./MockServer";
@@ -392,8 +393,10 @@ export function CollectionsPanel() {
           >
             <Download size={15} />
           </IconButton>
+          <TrashButton />
         </div>
       </div>
+      <UndoDeleteBar />
       {exportNote && (
         <div role="status" className={cx("px-3 pb-1 text-[11px]", exportNote.ok ? "text-emerald-500" : "text-rose-500")}>
           {exportNote.text}

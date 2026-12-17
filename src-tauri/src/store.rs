@@ -48,7 +48,116 @@ CREATE TABLE IF NOT EXISTS collections (
     auth        TEXT NOT NULL DEFAULT '{}',
     extra       TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS trash (
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    collection_id   TEXT NOT NULL DEFAULT '',
+    collection_name TEXT NOT NULL DEFAULT '',
+    parent_id       TEXT NOT NULL DEFAULT '',
+    payload         TEXT NOT NULL,
+    deleted_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trash_deleted ON trash(deleted_at DESC);
 "#;
+
+/// Deleted things are kept this long, and at most this many.
+pub const TRASH_DAYS: i64 = 30;
+pub const TRASH_MAX: i64 = 500;
+
+/// A deleted collection, folder, request or environment, kept for restoring.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    #[serde(default)]
+    pub id: String,
+    /// "collection" | "folder" | "request" | "environment"
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub collection_id: String,
+    #[serde(default)]
+    pub collection_name: String,
+    /// The folder it was in ("" = top level).
+    #[serde(default)]
+    pub parent_id: String,
+    /// The deleted object as JSON (left out of listings).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub payload: String,
+    #[serde(default)]
+    pub deleted_at: i64,
+    #[serde(default)]
+    pub size: usize,
+}
+
+pub fn trash_put(conn: &Connection, e: &TrashEntry) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO trash (id, kind, name, collection_id, collection_name, parent_id, payload, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![e.id, e.kind, e.name, e.collection_id, e.collection_name, e.parent_id, e.payload, e.deleted_at],
+    )?;
+    trash_prune(conn, e.deleted_at)?;
+    Ok(())
+}
+
+/// Drop entries older than the retention period, and the oldest past the cap.
+pub fn trash_prune(conn: &Connection, now: i64) -> anyhow::Result<()> {
+    conn.execute("DELETE FROM trash WHERE deleted_at < ?1", params![now - TRASH_DAYS * 86_400_000])?;
+    conn.execute(
+        "DELETE FROM trash WHERE id NOT IN (SELECT id FROM trash ORDER BY deleted_at DESC LIMIT ?1)",
+        params![TRASH_MAX],
+    )?;
+    Ok(())
+}
+
+pub fn trash_list(conn: &Connection) -> anyhow::Result<Vec<TrashEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, name, collection_id, collection_name, parent_id, length(payload), deleted_at FROM trash ORDER BY deleted_at DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(TrashEntry {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            name: r.get(2)?,
+            collection_id: r.get(3)?,
+            collection_name: r.get(4)?,
+            parent_id: r.get(5)?,
+            payload: String::new(),
+            size: r.get::<_, i64>(6)? as usize,
+            deleted_at: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn trash_get(conn: &Connection, id: &str) -> anyhow::Result<Option<TrashEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, name, collection_id, collection_name, parent_id, payload, deleted_at FROM trash WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query_map(params![id], |r| {
+        let payload: String = r.get(6)?;
+        Ok(TrashEntry {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            name: r.get(2)?,
+            collection_id: r.get(3)?,
+            collection_name: r.get(4)?,
+            parent_id: r.get(5)?,
+            size: payload.len(),
+            payload,
+            deleted_at: r.get(7)?,
+        })
+    })?;
+    Ok(rows.next().transpose()?)
+}
+
+/// Delete one entry, or (None) empty the trash.
+pub fn trash_delete(conn: &Connection, id: Option<&str>) -> anyhow::Result<usize> {
+    Ok(match id {
+        Some(id) => conn.execute("DELETE FROM trash WHERE id = ?1", params![id])?,
+        None => conn.execute("DELETE FROM trash", [])?,
+    })
+}
 
 /// Open (creating if needed) the database and ensure the schema exists.
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
@@ -72,6 +181,7 @@ fn init(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE collections ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'",
         [],
     );
+    let _ = trash_prune(conn, crate::model::now_millis());
     Ok(())
 }
 
@@ -361,6 +471,39 @@ pub fn set_globals(conn: &Connection, vars: &[KeyValue]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn trash_keeps_lists_restores_and_prunes() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        let now = crate::model::now_millis();
+        let entry = |id: &str, at: i64| TrashEntry {
+            id: id.into(),
+            kind: "request".into(),
+            name: format!("req {id}"),
+            collection_id: "c".into(),
+            collection_name: "Shop".into(),
+            parent_id: "f".into(),
+            payload: r#"{"id":"x"}"#.into(),
+            deleted_at: at,
+            size: 0,
+        };
+        trash_put(&conn, &entry("old", now - (TRASH_DAYS + 1) * 86_400_000)).unwrap();
+        trash_put(&conn, &entry("a", now - 1000)).unwrap();
+        trash_put(&conn, &entry("b", now)).unwrap();
+        let list = trash_list(&conn).unwrap();
+        assert_eq!(list.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["b", "a"], "newest first; expired entry pruned");
+        assert!(list[0].payload.is_empty() && list[0].size == 10, "listing leaves the payload out");
+        let got = trash_get(&conn, "a").unwrap().unwrap();
+        assert_eq!((got.payload.as_str(), got.parent_id.as_str(), got.collection_name.as_str()), (r#"{"id":"x"}"#, "f", "Shop"));
+        assert_eq!(trash_delete(&conn, Some("a")).unwrap(), 1);
+        assert!(trash_get(&conn, "a").unwrap().is_none());
+        for k in 0..(TRASH_MAX + 5) {
+            trash_put(&conn, &entry(&format!("n{k}"), now + k)).unwrap();
+        }
+        assert_eq!(trash_list(&conn).unwrap().len() as i64, TRASH_MAX, "capped");
+        assert_eq!(trash_delete(&conn, None).unwrap() as i64, TRASH_MAX);
+    }
     use super::*;
     use crate::model::Auth;
 

@@ -7,6 +7,7 @@ import type { KeyValue, SavedEnvironment } from "../lib/types";
 import { environmentToPostman, fileStem, globalsToPostman } from "../lib/postmanExport";
 import { redactEnvironment, redactVariables, scanEnvironment, scanVariables } from "../lib/secrets";
 import { useSecretGuard } from "./SecretGuard";
+import { UndoDeleteBar } from "./Trash";
 import {
   AnchoredPanel,
   BodyPortal,
@@ -307,6 +308,7 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
                 {note.text}
               </div>
             )}
+            <UndoDeleteBar />
           </aside>
 
           {/* editor */}
