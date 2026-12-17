@@ -115,6 +115,8 @@ interface ContainerSettings {
   preRequestScript: string;
   postResponseScript: string;
   description: string;
+  /** Collections only: environment selected when one of its requests opens. */
+  pinnedEnvId: string;
 }
 type SettingsTab = "auth" | "variables" | "scripts" | "docs";
 
@@ -152,7 +154,9 @@ function SettingsModal({
     preRequestScript: initial.preRequestScript ?? "",
     postResponseScript: initial.postResponseScript ?? "",
     description: initial.description ?? "",
+    pinnedEnvId: initial.pinnedEnvId ?? "",
   });
+  const envs = useStore((s) => s.envs);
   const set = (p: Partial<ContainerSettings>) => setDraft((d) => ({ ...d, ...p }));
   const where = kind === "collection" ? "this collection" : "this folder";
   const tabs: SegOption<SettingsTab>[] = [
@@ -208,6 +212,23 @@ function SettingsModal({
                   bulkEdit
                   secrets
                 />
+                <label className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2 text-xs text-slate-600 dark:border-white/[0.06] dark:text-slate-300">
+                  <span className="font-medium">Pinned environment</span>
+                  <select
+                    value={draft.pinnedEnvId}
+                    onChange={(e) => set({ pinnedEnvId: e.target.value })}
+                    aria-label="Pinned environment"
+                    className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs dark:border-white/10 dark:bg-[#141922]"
+                  >
+                    <option value="">None — keep whatever is selected</option>
+                    {envs.map((e) => (
+                      <option key={e.id} value={e.id}>
+                        {e.name}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="basis-full text-[11px] text-slate-400">Opening a request from this collection switches to this environment.</span>
+                </label>
               </div>
             )}
             {tab === "scripts" && (

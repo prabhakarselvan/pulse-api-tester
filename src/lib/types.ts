@@ -367,6 +367,8 @@ export interface Collection {
   /** Scripts run before / after every request in the collection. */
   preRequestScript?: string;
   postResponseScript?: string;
+  /** Environment selected automatically when a request from this collection opens. */
+  pinnedEnvId?: string;
 }
 
 /** Socket.IO connection options. */

@@ -3,6 +3,7 @@ import { FileUp, Plus, Settings, Trash2, X } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { detectSystemProxy, getNetSettings, readTextFile, setNetSettings, type NetSettings } from "../lib/api";
 import { BodyPortal, Button, IconButton, Panel, Segmented, cx } from "./ui";
+import { useStore } from "../store";
 
 export const OPEN_SETTINGS_EVENT = "pulse:open-settings";
 
@@ -24,7 +25,7 @@ export function SettingsButton() {
   );
 }
 
-type Tab = "certs" | "proxy" | "responses";
+type Tab = "general" | "certs" | "proxy" | "responses";
 
 const EMPTY: NetSettings = { caPem: "", clientCerts: [], proxyMode: "", proxyUrl: "", proxyBypass: "", maxResponseMb: null };
 
@@ -40,7 +41,9 @@ const input =
   "no-drag w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-100";
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
-  const [tab, setTab] = useState<Tab>("certs");
+  const [tab, setTab] = useState<Tab>("general");
+  const autosave = useStore((st) => st.autosave);
+  const setAutosave = useStore((st) => st.setAutosave);
   const [s, setS] = useState<NetSettings>(EMPTY);
   const [loaded, setLoaded] = useState(false);
   const [system, setSystem] = useState<Record<string, string> | null>(null);
@@ -87,6 +90,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">Settings</span>
               <Segmented
                 options={[
+                  { value: "general", label: "General" },
                   { value: "certs", label: "Certificates" },
                   { value: "proxy", label: "Proxy" },
                   { value: "responses", label: "Responses" },
@@ -100,7 +104,20 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             </div>
 
             <div className="min-h-0 flex-1 space-y-4 overflow-auto p-4 text-xs text-slate-600 dark:text-slate-300">
-              {!loaded ? null : tab === "certs" ? (
+              {tab === "general" ? (
+                <section className="space-y-3">
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 p-2.5 dark:border-white/[0.07]">
+                    <input type="checkbox" checked={autosave} onChange={(e) => setAutosave(e.target.checked)} aria-label="Autosave" className="mt-0.5 accent-indigo-500" />
+                    <span>
+                      <span className="font-medium text-slate-700 dark:text-slate-200">Autosave requests</span>
+                      <span className="block text-[11px] text-slate-400">
+                        Requests that already live in a collection or in Saved are saved a moment after you stop editing. New
+                        requests still ask where to go. ⌘S always saves in place; ⇧⌘S saves a copy somewhere else.
+                      </span>
+                    </span>
+                  </label>
+                </section>
+              ) : !loaded ? null : tab === "certs" ? (
                 <>
                   <section className="space-y-1.5">
                     <div className="flex items-center justify-between">
@@ -220,9 +237,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               <Button variant="ghost" onClick={onClose}>
                 Close
               </Button>
-              <Button variant="primary" onClick={save} disabled={busy || !loaded}>
-                Save
-              </Button>
+              {tab === "general" ? (
+                <span className="mr-auto text-[11px] text-slate-400">Changes here apply right away.</span>
+              ) : (
+                <Button variant="primary" onClick={save} disabled={busy || !loaded}>
+                  Save
+                </Button>
+              )}
             </div>
           </div>
         </Panel>

@@ -358,6 +358,7 @@ pub fn save_collection(conn: &Connection, item: &Collection) -> anyhow::Result<(
         description: item.description.clone(),
         pre_request_script: item.pre_request_script.clone(),
         post_response_script: item.post_response_script.clone(),
+        pinned_env_id: item.pinned_env_id.clone(),
     })?;
     conn.execute(
         "INSERT INTO collections (id, name, items, auth, extra, created_at, updated_at)
@@ -405,6 +406,7 @@ pub fn list_collections(conn: &Connection) -> anyhow::Result<Vec<Collection>> {
             description: extra.description,
             pre_request_script: extra.pre_request_script,
             post_response_script: extra.post_response_script,
+            pinned_env_id: extra.pinned_env_id,
             created_at: row.get(3)?,
             updated_at: row.get(4)?,
         })
@@ -526,6 +528,7 @@ mod tests {
             description: "# Orders API".into(),
             pre_request_script: "pm.variables.set('a','1')".into(),
             post_response_script: "pm.test('ok', () => {})".into(),
+            pinned_env_id: "env-1".into(),
         };
         save_collection(&conn, &col).unwrap();
         let got = list_collections(&conn).unwrap();
@@ -534,6 +537,7 @@ mod tests {
         assert_eq!(got[0].description, "# Orders API");
         assert!(got[0].pre_request_script.contains("pm.variables.set"));
         assert!(got[0].post_response_script.contains("pm.test"));
+        assert_eq!(got[0].pinned_env_id, "env-1");
     }
 
     #[test]

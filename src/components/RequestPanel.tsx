@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ClipboardPaste, Code2, FilePlus, Radio, Save, Send } from "lucide-react";
-import { kvMap, useStore, type BuilderTab } from "../store";
+import { kvMap, tabIsDirty, useStore, type BuilderTab } from "../store";
 import { paramsFromUrl, syncPathVariables, urlFromParams } from "../lib/urlParams";
 import type { Auth, CollectionItem, KeyValue, SavedEnvironment } from "../lib/types";
 import { methodColor, type BodyLang } from "../lib/format";
@@ -36,6 +36,7 @@ export function RequestPanel() {
   const patch = useStore((s) => s.patch);
   const setRequest = useStore((s) => s.setRequest);
   const [curlNote, setCurlNote] = useState<string | null>(null);
+  const notice = useStore((s) => s.notice);
   const send = useStore((s) => s.send);
   const loading = useStore((s) => s.loading);
   const builderTab = useStore((s) => s.builderTab);
@@ -249,9 +250,9 @@ export function RequestPanel() {
         )}
       </div>
 
-      {curlNote && (
+      {(curlNote || notice) && (
         <div role="status" className="-mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
-          {curlNote}
+          {curlNote ?? notice}
         </div>
       )}
 
@@ -1164,20 +1165,63 @@ function SaveControl() {
     setOpen(true);
   };
 
-  // Cmd/Ctrl+S opens this same Save dialog (muscle memory from Postman). Use a
-  // ref so the one window listener always calls the latest closure.
+  // Cmd/Ctrl+S saves in place when the request already has a home (its
+  // collection item or Saved entry), like Postman; otherwise, and with Shift
+  // (Save as…), it opens this dialog. A ref keeps the listener current.
+  const saveInPlace = useStore((s) => s.saveInPlace);
+  const [savedFlash, setSavedFlash] = useState<{ text: string; ok: boolean } | null>(null);
+  const flashSaved = (f: { text: string; ok: boolean }) => {
+    setSavedFlash(f);
+    setTimeout(() => setSavedFlash(null), f.ok ? 1400 : 4000);
+  };
+  const quickSave = async () => {
+    try {
+      if (!(await saveInPlace())) openDialog();
+      else flashSaved({ text: source ? "Saved to collection" : "Saved", ok: true });
+    } catch (e) {
+      flashSaved({ text: e instanceof Error ? e.message : String(e), ok: false });
+    }
+  };
   const openRef = useRef(openDialog);
   openRef.current = openDialog;
+  const quickRef = useRef(quickSave);
+  quickRef.current = quickSave;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "s") {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        openRef.current();
+        if (e.shiftKey) openRef.current();
+        else void quickRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Autosave (Settings → General): requests that already have a home save
+  // themselves shortly after the last edit.
+  const autosave = useStore((s) => s.autosave);
+  useEffect(() => {
+    if (!autosave) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = useStore.subscribe((s, prev) => {
+      if (s.request === prev.request && s.requestName === prev.requestName) return;
+      if (s.activeTabId !== prev.activeTabId) return; // switching tabs isn't an edit
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        const st = useStore.getState();
+        if (!tabIsDirty(st.requestName, st.request, st.baseline)) return;
+        if (!st.collectionSource && !st.activeId) return;
+        st.saveInPlace()
+          .then((ok) => ok && flashSaved({ text: "Autosaved", ok: true }))
+          .catch((e) => flashSaved({ text: `Autosave failed: ${e instanceof Error ? e.message : String(e)}`, ok: false }));
+      }, 1500);
+    });
+    return () => {
+      unsub();
+      if (timer) clearTimeout(timer);
+    };
+  }, [autosave]);
 
   const run = async (fn: () => Promise<void>, ok: string) => {
     if (busy) return;
@@ -1209,9 +1253,16 @@ function SaveControl() {
 
   return (
     <>
-      <Button variant="subtle" onClick={openDialog} title="Save request">
-        <Save size={15} />
-      </Button>
+      <span className="relative">
+        <Button variant="subtle" onClick={openDialog} title="Save request (⌘S saves in place, ⇧⌘S saves as…)">
+          <Save size={15} />
+        </Button>
+        {savedFlash && (
+          <span role="status" className={cx("absolute right-0 top-full z-10 mt-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] shadow", savedFlash.ok ? "bg-emerald-500 text-white" : "bg-rose-500 text-white")}>
+            {savedFlash.text}
+          </span>
+        )}
+      </span>
       {open && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"

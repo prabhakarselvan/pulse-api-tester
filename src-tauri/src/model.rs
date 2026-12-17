@@ -700,6 +700,10 @@ pub struct Collection {
     pub pre_request_script: String,
     #[serde(default)]
     pub post_response_script: String,
+    /// Environment selected automatically when a request from this collection
+    /// is opened ("" = none pinned).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pinned_env_id: String,
 }
 
 /// The collection-level fields kept in the `extra` JSON column (everything
@@ -711,6 +715,8 @@ pub struct CollectionExtra {
     pub description: String,
     pub pre_request_script: String,
     pub post_response_script: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pinned_env_id: String,
 }
 
 /// A named environment: a set of `{{variable}}` substitutions.

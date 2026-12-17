@@ -414,12 +414,21 @@ interface State {
   refreshSaved: () => Promise<void>;
   refreshHistory: () => Promise<void>;
   saveCurrent: (name: string) => Promise<void>;
+  /** Save the active request where it already lives (its collection item or
+   *  Saved entry). Returns false when it has no home yet (needs Save as). */
+  saveInPlace: () => Promise<boolean>;
+  /** Save requests that already have a home automatically after edits. */
+  autosave: boolean;
+  setAutosave: (on: boolean) => void;
   removeSaved: (id: string) => Promise<void>;
   clearHistory: () => Promise<void>;
   loadSaved: (item: SavedRequest) => void;
   loadHistory: (entry: HistoryEntry) => void;
   loadRequest: (req: HttpRequest, name?: string) => void;
   loadCollectionRequest: (source: CollectionSource, req: HttpRequest) => void;
+  /** A short message under the URL bar (e.g. an environment switch). */
+  notice: string | null;
+  flashNotice: (text: string) => void;
   /** Save the current request back into its origin collection item. */
   updateCollectionRequest: () => Promise<void>;
 
@@ -473,7 +482,7 @@ interface State {
   /** Change collection-level settings (variables, scripts, docs, auth, name). */
   updateCollection: (
     collectionId: string,
-    partial: Partial<Pick<Collection, "name" | "auth" | "variables" | "description" | "preRequestScript" | "postResponseScript">>,
+    partial: Partial<Pick<Collection, "name" | "auth" | "variables" | "description" | "preRequestScript" | "postResponseScript" | "pinnedEnvId">>,
   ) => Promise<void>;
   /** Change a folder's settings (scripts, docs, auth). */
   updateCollectionItem: (
@@ -591,6 +600,7 @@ let closeArmTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Monitors that are mid-check (prevents overlapping polls of the same endpoint).
 const monitorInFlight = new Set<string>();
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 function persistMonitors(monitors: Monitor[]): void {
   try {
     localStorage.setItem("pulse.monitors", JSON.stringify(monitors));
@@ -1735,6 +1745,10 @@ export const useStore = create<State>((set, get) => {
   },
 
   init: async () => {
+    void api
+      .getUiPref("autosave")
+      .then((v) => set({ autosave: v === "1" }))
+      .catch(() => {});
     // Restore the workspace tabs from the last session.
     try {
       const raw = LS.get("pulse.tabs", "");
@@ -1897,6 +1911,25 @@ export const useStore = create<State>((set, get) => {
     await get().refreshSaved();
   },
 
+  saveInPlace: async () => {
+    const st = get();
+    if (st.collectionSource) {
+      await st.updateCollectionRequest();
+      return true;
+    }
+    if (st.activeId) {
+      await st.saveCurrent(st.requestName);
+      return true;
+    }
+    return false;
+  },
+
+  autosave: false,
+  setAutosave: (on) => {
+    set({ autosave: on });
+    void api.setUiPref("autosave", on ? "1" : null).catch(() => {});
+  },
+
   removeSaved: async (id) => {
     await api.deleteSaved(id);
     if (get().activeId === id) set({ activeId: null });
@@ -1932,6 +1965,20 @@ export const useStore = create<State>((set, get) => {
       { name: source.itemName, request, requestMode: modeOf(req), collectionSource: source },
       (t) => t.collectionSource?.itemId === source.itemId,
     );
+    // A collection with a pinned environment switches to it.
+    const col = get().collections.find((c) => c.id === source.collectionId);
+    const pinned = col?.pinnedEnvId ? get().envs.find((e) => e.id === col.pinnedEnvId) : undefined;
+    if (col && pinned && get().activeEnvId !== pinned.id) {
+      void get().setActiveEnvId(pinned.id);
+      get().flashNotice(`Switched to the “${pinned.name}” environment (pinned to ${col.name}).`);
+    }
+  },
+
+  notice: null,
+  flashNotice: (text) => {
+    set({ notice: text });
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => set({ notice: null }), 5000);
   },
 
   updateCollectionRequest: async () => {
