@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Keyboard, X } from "lucide-react";
-import { IconButton, Panel } from "./ui";
+import { BodyPortal, IconButton, Panel } from "./ui";
 
 const MOD =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || "") ? "⌘" : "Ctrl";
@@ -45,6 +45,7 @@ export function ShortcutsHelp() {
         <Keyboard size={15} />
       </IconButton>
       {open && (
+        <BodyPortal>
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
           onClick={() => setOpen(false)}
@@ -72,6 +73,7 @@ export function ShortcutsHelp() {
             </Panel>
           </div>
         </div>
+        </BodyPortal>
       )}
     </>
   );

@@ -1,7 +1,7 @@
 import { Activity, Moon, PanelBottom, PanelRight, Sun } from "lucide-react";
 import { useStore } from "../store";
 import { IconButton, cx } from "./ui";
-import { EnvControl } from "./EnvManager";
+import { EnvControl, QuickLook } from "./EnvManager";
 import { CookieControl } from "./CookieManager";
 import { ShortcutsHelp } from "./ShortcutsHelp";
 import { ConsoleToggle } from "./ConsolePanel";
@@ -31,6 +31,7 @@ export function TitleBar() {
 
       <div className="no-drag ml-auto flex items-center gap-2">
         <EnvControl />
+        <QuickLook />
         <CookieControl />
         <ConsoleToggle />
         <ShortcutsHelp />

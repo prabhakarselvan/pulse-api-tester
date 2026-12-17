@@ -6,9 +6,11 @@
 // waiting on pm.sendRequest doesn't count against that budget.
 
 import type { HttpRequest, HttpResponse } from "./types";
-import type { SandboxInput, SandboxOutput } from "./sandbox";
+import type { CookieJarOp, SandboxInput, SandboxOutput } from "./sandbox";
 
 export type {
+  CookieJarOp,
+  JarCookie,
   LogLine,
   SandboxExecution,
   SandboxInfo,
@@ -20,6 +22,8 @@ export type ScriptResult = SandboxOutput;
 export interface RunScriptOptions {
   /** Performs pm.sendRequest calls on the script's behalf. */
   sendRequest?: (req: HttpRequest) => Promise<HttpResponse>;
+  /** Performs pm.cookies.jar() operations. */
+  cookieJar?: (op: CookieJarOp) => Promise<unknown>;
   /** Budget for the script itself, excluding sendRequest waits (default 5s). */
   timeoutMs?: number;
 }
@@ -80,21 +84,26 @@ export function runScript(input: SandboxInput, opts: RunScriptOptions = {}): Pro
 
     worker.onmessage = (e: MessageEvent) => {
       const d = e.data || {};
-      if (d.type === "sendRequest") {
+      if (d.type === "host") {
+        // Time spent waiting on the host doesn't count against the script.
         if (inFlight++ === 0) pause();
         const reply = (msg: object) => {
           if (finished) return;
-          worker.postMessage(msg);
+          worker.postMessage({ type: "hostResult", id: d.id, ...msg });
           if (--inFlight === 0) arm();
         };
-        if (!opts.sendRequest) {
-          reply({ type: "sendRequestResult", id: d.id, error: "pm.sendRequest isn't available here." });
+        const handler =
+          d.method === "sendRequest" ? opts.sendRequest : d.method === "cookieJar" ? opts.cookieJar : undefined;
+        if (!handler) {
+          reply({ error: d.method === "sendRequest" ? "pm.sendRequest isn't available here." : "The cookie jar isn't available here." });
           return;
         }
-        opts.sendRequest(d.request).then(
-          (response) => reply({ type: "sendRequestResult", id: d.id, response }),
-          (err) => reply({ type: "sendRequestResult", id: d.id, error: err instanceof Error ? err.message : String(err) }),
-        );
+        Promise.resolve()
+          .then(() => (handler as (a: unknown) => Promise<unknown>)(d.arg))
+          .then(
+            (result) => reply({ result }),
+            (err) => reply({ error: err instanceof Error ? err.message : String(err) }),
+          );
         return;
       }
       if (d.type === "done") {

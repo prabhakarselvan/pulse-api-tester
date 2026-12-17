@@ -20,6 +20,8 @@ import { parseOpenApi } from "./lib/openapi";
 import { resolveRequestAuth } from "./lib/authResolve";
 import {
   runScript,
+  type CookieJarOp,
+  type JarCookie,
   type LogLine,
   type SandboxExecution,
   type SandboxInfo,
@@ -27,6 +29,9 @@ import {
   type TestResult,
 } from "./lib/scripting";
 import { normalizeUrlParams } from "./lib/urlParams";
+
+/** URLs typed without a scheme are sent as https:// (matches build_url in client.rs). */
+const withScheme = (url: string) => (url.includes("://") ? url.trim() : `https://${url.trim()}`);
 
 /** One line in the session console: a request that went out, or a script log. */
 export interface ConsoleEntry {
@@ -58,6 +63,8 @@ export interface ImportSummary {
   collections: number;
   requests: number;
   environments: number;
+  /** Global variables added or updated from a Postman globals file. */
+  globals?: number;
 }
 export type BuilderTab =
   | "params"
@@ -76,7 +83,8 @@ export type ResponseTab =
   | "diff"
   | "security"
   | "profile"
-  | "tests";
+  | "tests"
+  | "visualize";
 export type BodyView = "pretty" | "raw" | "preview" | "tree";
 
 /** Protocol the request builder is driving. */
@@ -768,11 +776,40 @@ export const useStore = create<State>((set, get) => {
     // pm.sendRequest goes through the backend (no history), with the variables
     // as they stand when the script started.
     const hostSend = (r: HttpRequest) => api.probeRequest(r, flattenScopes(scopes));
+    // pm.cookies.jar() reads and edits the app's cookie jar.
+    const hostJar = async (op: CookieJarOp): Promise<unknown> => {
+      switch (op.action) {
+        case "getAll":
+          return api.cookiesForUrl(withScheme(op.url));
+        case "set":
+          await api.setCookie(withScheme(op.url), op.setCookie);
+          return null;
+        case "unset":
+          await api.removeCookiesForUrl(withScheme(op.url), op.name);
+          return null;
+        case "clear":
+          await api.removeCookiesForUrl(withScheme(op.url));
+          return null;
+      }
+    };
+    // pm.cookies: the jar's cookies for this request's URL. Only fetched when
+    // the script mentions cookies at all.
+    const jarCookiesFor = async (code: string, response: HttpResponse | null): Promise<JarCookie[] | undefined> => {
+      if (!/\bcookies\b/.test(code)) return undefined;
+      const vars = flattenScopes(scopes);
+      const url = response?.finalUrl || effective.url.replace(/\{\{([^{}]+?)\}\}/g, (m, k: string) => vars[k] ?? m);
+      try {
+        return await api.cookiesForUrl(withScheme(url));
+      } catch {
+        return [];
+      }
+    };
 
     const runStep = async (step: ScriptStep, phase: "pre" | "post", response: HttpResponse | null) => {
+      const cookies = await jarCookiesFor(step.code, response);
       const r = await runScript(
-        { phase, code: step.code, request: effective, response, scopes, info: opts.info },
-        { sendRequest: hostSend },
+        { phase, code: step.code, request: effective, response, scopes, info: opts.info, cookies },
+        { sendRequest: hostSend, cookieJar: hostJar },
       );
       if (phase === "pre") effective = r.request;
       scopes = r.scopes;
@@ -1624,6 +1661,7 @@ export const useStore = create<State>((set, get) => {
     let collections = 0;
     let requests = 0;
     let environments = 0;
+    let globals = 0;
     for (const text of jsonTexts) {
       let parsed;
       try {
@@ -1639,15 +1677,25 @@ export const useStore = create<State>((set, get) => {
         await api.saveEnv(e);
         environments++;
       }
+      if (parsed.globals.length) {
+        // Imported values win; existing globals with other names stay.
+        const incoming = new Map(parsed.globals.map((g) => [g.key, g]));
+        const merged = [
+          ...get().globals.filter((g) => !incoming.has(g.key)),
+          ...parsed.globals,
+        ];
+        await get().setGlobals(merged);
+        globals += parsed.globals.length;
+      }
       requests += parsed.requestCount;
     }
     await Promise.all([get().refreshCollections(), get().refreshEnvs()]);
-    if (collections === 0 && environments === 0) {
+    if (collections === 0 && environments === 0 && globals === 0) {
       throw new Error(
-        "No Postman collections or environments found. Make sure the file is a Postman v2.0/v2.1 export.",
+        "No Postman collections, environments or globals found. Make sure the file is a Postman v2.0/v2.1 export.",
       );
     }
-    return { collections, requests, environments };
+    return { collections, requests, environments, globals };
   },
 
   importOpenApi: async (texts, urlHint) => {

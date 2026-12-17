@@ -106,7 +106,16 @@ export const listCookies = () => invoke<Cookie[]>("list_cookies");
 export const clearCookies = () => invoke<void>("clear_cookies");
 export const deleteCookie = (domain: string, path: string, name: string) =>
   invoke<void>("delete_cookie", { domain, path, name });
+/** Cookies a request to `url` would send. */
+export const cookiesForUrl = (url: string) => invoke<Cookie[]>("cookies_for_url", { url });
+/** Store `setCookie` (Set-Cookie syntax) as if `url` had returned it. */
+export const setCookie = (url: string, setCookie: string) => invoke<void>("set_cookie", { url, setCookie });
+/** Remove the cookies sent to `url` (only `name` when given); returns how many. */
+export const removeCookiesForUrl = (url: string, name?: string) =>
+  invoke<number>("remove_cookies_for_url", { url, name: name ?? null });
 export const cookiesEnabled = () => invoke<boolean>("cookies_enabled");
+/** Store a rendered pm.visualizer page; returns the id it is served under. */
+export const setVisualization = (html: string) => invoke<string>("set_visualization", { html });
 export const setCookiesEnabled = (enabled: boolean) =>
   invoke<void>("set_cookies_enabled", { enabled });
 

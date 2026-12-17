@@ -127,11 +127,13 @@ pub async fn oauth2_token(
             enabled: true,
             key: "Content-Type".into(),
             value: "application/x-www-form-urlencoded".into(),
+            ..Default::default()
         },
         KeyValue {
             enabled: true,
             key: "Accept".into(),
             value: "application/json".into(),
+            ..Default::default()
         },
     ];
 
@@ -143,6 +145,7 @@ pub async fn oauth2_token(
             enabled: true,
             key: "Authorization".into(),
             value: format!("Basic {enc}"),
+            ..Default::default()
         });
     } else {
         if !a.client_id.is_empty() {
@@ -256,6 +259,58 @@ pub fn delete_cookie(domain: String, path: String, name: String) {
         j.cookies
             .retain(|c| !(c.domain == domain && c.path == path && c.name == name));
     }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_cookie_url(url: &str) -> Result<url::Url, String> {
+    let u = url::Url::parse(url.trim()).map_err(|e| format!("Invalid URL {url:?}: {e}"))?;
+    if u.host_str().is_none() {
+        return Err(format!("URL {url:?} has no host"));
+    }
+    Ok(u)
+}
+
+/// The cookies a request to `url` would send (scripts: `pm.cookies`, jar.getAll).
+#[tauri::command]
+pub fn cookies_for_url(url: String) -> Result<Vec<net::cookies::Cookie>, String> {
+    let u = parse_cookie_url(&url)?;
+    let j = net::cookies::jar().lock().map_err(|_| "cookie jar unavailable".to_string())?;
+    Ok(j.matching(&u, now_ms()).into_iter().cloned().collect())
+}
+
+/// Store a cookie as if `url` had answered with `Set-Cookie: <set_cookie>`.
+/// Domain/path default from the URL exactly as for a real response.
+#[tauri::command]
+pub fn set_cookie(url: String, set_cookie: String) -> Result<(), String> {
+    let u = parse_cookie_url(&url)?;
+    if net::cookies::parse_set_cookie(&u, &set_cookie, now_ms()).is_none() {
+        return Err(format!("Not a valid cookie: {set_cookie:?}"));
+    }
+    let mut j = net::cookies::jar().lock().map_err(|_| "cookie jar unavailable".to_string())?;
+    j.store_from_response(&u, &[set_cookie], now_ms());
+    Ok(())
+}
+
+/// Remove the cookies a request to `url` would send — all, or only `name`.
+#[tauri::command]
+pub fn remove_cookies_for_url(url: String, name: Option<String>) -> Result<usize, String> {
+    let u = parse_cookie_url(&url)?;
+    let mut j = net::cookies::jar().lock().map_err(|_| "cookie jar unavailable".to_string())?;
+    let doomed: Vec<(String, String, String)> = j
+        .matching(&u, now_ms())
+        .into_iter()
+        .filter(|c| name.as_deref().map_or(true, |n| c.name == n))
+        .map(|c| (c.domain.clone(), c.path.clone(), c.name.clone()))
+        .collect();
+    j.cookies
+        .retain(|c| !doomed.iter().any(|(d, p, n)| &c.domain == d && &c.path == p && &c.name == n));
+    Ok(doomed.len())
 }
 
 /// Whether the jar auto-captures and auto-sends cookies.

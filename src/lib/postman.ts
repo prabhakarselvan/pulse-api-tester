@@ -19,6 +19,8 @@ import { defaultAuth, defaultBody, defaultRequest } from "./samples";
 export interface PostmanImport {
   collections: Collection[];
   environments: SavedEnvironment[];
+  /** Variables from a Postman globals export (merged into Pulse's globals). */
+  globals: KeyValue[];
   requestCount: number;
 }
 
@@ -316,13 +318,24 @@ function isEnvironment(obj: any): boolean {
   );
 }
 
+/** Postman variable rows → Pulse rows, keeping the "secret" type. */
+function mapVarValues(values: any): KeyValue[] {
+  return (Array.isArray(values) ? values : [])
+    .filter((v: any) => v && v.key)
+    .map((v: any) => ({
+      enabled: v.enabled !== false,
+      key: String(v.key),
+      value: v.value == null ? "" : typeof v.value === "object" ? JSON.stringify(v.value) : String(v.value),
+      ...(v.type === "secret" ? { secret: true } : {}),
+      ...(typeof v.description === "string" && v.description ? { description: v.description } : {}),
+    }));
+}
+
 function mapEnvironment(obj: any): SavedEnvironment {
   return {
     id: "",
     name: String(obj.name ?? "Imported environment"),
-    variables: (obj.values ?? [])
-      .filter((v: any) => v && v.key)
-      .map((v: any) => ({ enabled: v.enabled !== false, key: String(v.key), value: String(v.value ?? "") })),
+    variables: mapVarValues(obj.values),
     createdAt: 0,
     updatedAt: 0,
   };
@@ -352,6 +365,7 @@ export function parsePostman(jsonText: string): PostmanImport {
   const data = JSON.parse(jsonText);
   const collections: Collection[] = [];
   const environments: SavedEnvironment[] = [];
+  const globals: KeyValue[] = [];
 
   const roots: any[] = Array.isArray(data) ? data : [data];
 
@@ -364,7 +378,10 @@ export function parsePostman(jsonText: string): PostmanImport {
     if (Array.isArray(root.environments)) {
       for (const e of root.environments) if (isEnvironment(e)) environments.push(mapEnvironment(e));
     }
-    if (isCollection(root)) {
+    if (Array.isArray(root.globals)) globals.push(...mapVarValues(root.globals));
+    if (root._postman_variable_scope === "globals" && Array.isArray(root.values)) {
+      globals.push(...mapVarValues(root.values));
+    } else if (isCollection(root)) {
       // Collection variables stay on the collection (pm.collectionVariables),
       // resolving for its requests without picking an environment.
       collections.push(mapCollection(root));
@@ -374,5 +391,5 @@ export function parsePostman(jsonText: string): PostmanImport {
   }
 
   const requestCount = collections.reduce((n, c) => n + countRequests(c.items), 0);
-  return { collections, environments, requestCount };
+  return { collections, environments, globals, requestCount };
 }

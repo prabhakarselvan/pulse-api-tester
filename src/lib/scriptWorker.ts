@@ -26,24 +26,33 @@ import { executeScript } from "./sandbox";
 var nextId = 1;
 var waiting = new Map();
 
+// Every host capability (pm.sendRequest, the cookie jar) is one request/reply
+// round trip to the main thread, matched by id.
+function hostCall(method, arg) {
+  return new Promise(function (resolve, reject) {
+    var id = nextId++;
+    waiting.set(id, { resolve: resolve, reject: reject });
+    self.postMessage({ type: "host", id: id, method: method, arg: arg });
+  });
+}
+
 self.onmessage = function (e) {
   var d = e.data || {};
-  if (d.type === "sendRequestResult") {
+  if (d.type === "hostResult") {
     var w = waiting.get(d.id);
     if (!w) return;
     waiting.delete(d.id);
     if (d.error) w.reject(new Error(d.error));
-    else w.resolve(d.response);
+    else w.resolve(d.result);
     return;
   }
   if (d.type !== "run") return;
   var host = {
     sendRequest: function (request) {
-      return new Promise(function (resolve, reject) {
-        var id = nextId++;
-        waiting.set(id, { resolve: resolve, reject: reject });
-        self.postMessage({ type: "sendRequest", id: id, request: request });
-      });
+      return hostCall("sendRequest", request);
+    },
+    cookieJar: function (op) {
+      return hostCall("cookieJar", op);
     },
   };
   executeScript(d.input, host).then(

@@ -10,10 +10,15 @@
 // `responseBody`, …).
 
 import CryptoJS from "crypto-js";
+import lodash from "lodash";
+import moment from "moment";
+import { Buffer } from "buffer";
 import type { HttpRequest, HttpResponse, KeyValue } from "./types";
 import { validateJsonSchema } from "./jsonSchema";
 import { paramsFromUrl, splitUrl, urlFromParams } from "./urlParams";
 import { generateDynamicValue } from "./dynamic";
+import { xml2Json, xmlToJs, type Xml2JsOptions } from "./xml2json";
+import { parseCsv } from "./csv";
 
 export interface TestResult {
   name: string;
@@ -46,6 +51,27 @@ export interface SandboxInfo {
   collectionName?: string;
 }
 
+/** A cookie as scripts see it (the jar's shape; `expires` in ms or a date string). */
+export interface JarCookie {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  expires?: number | string | null;
+  maxAge?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  hostOnly?: boolean;
+  sameSite?: string;
+}
+
+/** Cookie-jar operations a script can ask the host to perform. */
+export type CookieJarOp =
+  | { action: "getAll"; url: string }
+  | { action: "set"; url: string; setCookie: string }
+  | { action: "unset"; url: string; name: string }
+  | { action: "clear"; url: string };
+
 export interface SandboxInput {
   phase: "pre" | "post";
   code: string;
@@ -53,11 +79,47 @@ export interface SandboxInput {
   response: HttpResponse | null;
   scopes: SandboxScopes;
   info?: SandboxInfo;
+  /** Jar cookies for the request URL (pm.cookies). */
+  cookies?: JarCookie[];
 }
 
 export interface SandboxHost {
   /** Send a request on the script's behalf (pm.sendRequest). */
   sendRequest?: (req: HttpRequest) => Promise<HttpResponse>;
+  /** Read or change the app's cookie jar (pm.cookies.jar()). */
+  cookieJar?: (op: CookieJarOp) => Promise<unknown>;
+}
+
+/** Set-Cookie syntax for a script-supplied cookie. */
+export function toSetCookie(c: JarCookie): string {
+  const parts = [`${c.name}=${c.value ?? ""}`];
+  if (c.domain) parts.push(`Domain=${c.domain}`);
+  if (c.path) parts.push(`Path=${c.path}`);
+  if (c.expires != null && c.expires !== "") {
+    const d = new Date(typeof c.expires === "number" ? c.expires : String(c.expires));
+    if (!Number.isNaN(d.getTime())) parts.push(`Expires=${d.toUTCString()}`);
+  }
+  if (c.maxAge != null) parts.push(`Max-Age=${c.maxAge}`);
+  if (c.secure) parts.push("Secure");
+  if (c.httpOnly) parts.push("HttpOnly");
+  if (c.sameSite) parts.push(`SameSite=${c.sameSite}`);
+  return parts.join("; ");
+}
+
+/** Postman's cookie object shape for a jar cookie. */
+function pmCookie(c: JarCookie): Record<string, unknown> {
+  const expires = typeof c.expires === "number" ? new Date(c.expires).toUTCString() : c.expires || undefined;
+  return {
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path ?? "/",
+    expires,
+    httpOnly: !!c.httpOnly,
+    secure: !!c.secure,
+    hostOnly: !!c.hostOnly,
+    session: expires === undefined,
+  };
 }
 
 export interface SandboxExecution {
@@ -832,7 +894,87 @@ export function executeScript(input: SandboxInput, host: SandboxHost = {}): Prom
       },
     );
     pending.push(tracked.catch(() => {}));
-    return tracked;
+    // Callback style reports errors through the callback; don't also leave an
+    // unhandled rejection behind.
+    return cb ? tracked.catch(() => undefined) : tracked;
+  };
+
+  // pm.cookies: the jar's cookies for this URL, plus any the response set.
+  const jarCall = (op: CookieJarOp, cb: ((err: any, res?: any) => void) | undefined, map: (r: any) => any) => {
+    if (!host.cookieJar) {
+      const e = new Error("The cookie jar isn't available here.");
+      if (typeof cb === "function") cb(e);
+      return cb ? Promise.resolve(undefined) : Promise.reject(e);
+    }
+    const tracked = host.cookieJar(op).then(map).then(
+      (res) => {
+        if (typeof cb === "function") {
+          try {
+            cb(null, res);
+          } catch (e) {
+            logs.push({ level: "error", text: `Error in cookie jar callback: ${errMsg(e)}` });
+          }
+        }
+        return res;
+      },
+      (err) => {
+        if (typeof cb === "function") {
+          try {
+            cb(err);
+          } catch (e) {
+            logs.push({ level: "error", text: `Error in cookie jar callback: ${errMsg(e)}` });
+          }
+        }
+        throw err;
+      },
+    );
+    pending.push(tracked.catch(() => {}));
+    return cb ? tracked.catch(() => undefined) : tracked;
+  };
+  const cookieJar = () => ({
+    getAll: (url: string, cb?: any) =>
+      jarCall({ action: "getAll", url: String(url) }, cb, (list: JarCookie[]) => (list ?? []).map(pmCookie)),
+    get: (url: string, name: string, cb?: any) =>
+      jarCall({ action: "getAll", url: String(url) }, cb, (list: JarCookie[]) => (list ?? []).find((c) => c.name === name)?.value),
+    set: (url: string, nameOrCookie: any, valueOrCb?: any, cb?: any) => {
+      const isObj = nameOrCookie && typeof nameOrCookie === "object";
+      const cookie: JarCookie = isObj
+        ? { ...nameOrCookie, name: String(nameOrCookie.name ?? nameOrCookie.key ?? ""), value: toStr(nameOrCookie.value) }
+        : { name: String(nameOrCookie), value: typeof valueOrCb === "function" ? "" : toStr(valueOrCb) };
+      const callback = isObj || typeof valueOrCb === "function" ? valueOrCb : cb;
+      if (!cookie.name) {
+        const e = new Error("pm.cookies.jar().set needs a cookie name.");
+        if (typeof callback === "function") callback(e);
+        return callback ? Promise.resolve(undefined) : Promise.reject(e);
+      }
+      return jarCall({ action: "set", url: String(url), setCookie: toSetCookie(cookie) }, callback, () => pmCookie(cookie));
+    },
+    unset: (url: string, name: string, cb?: any) =>
+      jarCall({ action: "unset", url: String(url), name: String(name) }, cb, () => undefined),
+    clear: (url: string, cb?: any) => jarCall({ action: "clear", url: String(url) }, cb, () => undefined),
+  });
+  const cookieItems: Record<string, unknown>[] = (() => {
+    const byName = new Map<string, Record<string, unknown>>();
+    for (const c of input.cookies ?? []) byName.set(c.name, pmCookie(c));
+    for (const c of responseApi ? responseApi.cookies.all() : []) {
+      byName.set(c.name, { path: "/", ...c, session: c.expires === undefined });
+    }
+    return [...byName.values()];
+  })();
+  const pmCookies = {
+    get: (n: string) => cookieItems.find((c) => c.name === n)?.value,
+    one: (n: string) => cookieItems.find((c) => c.name === n),
+    has: (n: string, v?: string) => cookieItems.some((c) => c.name === n && (v === undefined || c.value === v)),
+    toObject: () => Object.fromEntries(cookieItems.map((c) => [c.name, c.value])),
+    all: () => cookieItems.slice(),
+    count: () => cookieItems.length,
+    idx: (i: number) => cookieItems[i],
+    each: (fn: (c: any, i: number) => void) => cookieItems.forEach(fn),
+    map: (fn: (c: any, i: number) => unknown) => cookieItems.map(fn),
+    filter: (fn: (c: any, i: number) => boolean) => cookieItems.filter(fn),
+    find: (fn: (c: any, i: number) => boolean) => cookieItems.find(fn),
+    toJSON: () => cookieItems.slice(),
+    jar: cookieJar,
   };
 
   const variables = {
@@ -869,6 +1011,7 @@ export function executeScript(input: SandboxInput, host: SandboxHost = {}): Prom
     iterationData,
     request: requestApi,
     response: responseApi,
+    cookies: pmCookies,
     info: {
       eventName: input.phase === "pre" ? "prerequest" : "test",
       iteration: info.iteration ?? 0,
@@ -931,15 +1074,84 @@ export function executeScript(input: SandboxInput, host: SandboxHost = {}): Prom
       return { valid, error: tv4.error, missing: [] };
     },
   };
+  const xml2js = {
+    parseString(xml: string, optsOrCb: any, maybeCb?: any) {
+      const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+      const opts: Xml2JsOptions = typeof optsOrCb === "object" && optsOrCb ? optsOrCb : {};
+      let out: unknown, err: unknown = null;
+      try {
+        out = xmlToJs(xml, opts);
+      } catch (e) {
+        err = e;
+      }
+      if (typeof cb === "function") cb(err, out);
+      else if (err) throw err;
+      return out;
+    },
+    parseStringPromise: (xml: string, opts?: Xml2JsOptions) => Promise.resolve().then(() => xmlToJs(xml, opts)),
+  };
+  const querystring = {
+    parse: (s: string) => {
+      const out: Record<string, string | string[]> = {};
+      for (const [k, v] of new URLSearchParams(String(s))) {
+        const cur = out[k];
+        out[k] = cur === undefined ? v : Array.isArray(cur) ? [...cur, v] : [cur, v];
+      }
+      return out;
+    },
+    stringify: (o: Record<string, unknown>) =>
+      Object.entries(o ?? {})
+        .flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((x) => `${encodeURIComponent(k)}=${encodeURIComponent(String(x ?? ""))}`))
+        .join("&"),
+    escape: encodeURIComponent,
+    unescape: decodeURIComponent,
+  };
+  const deepEq = (a: unknown, b: unknown) => lodash.isEqual(a, b);
+  const assertFail = (msg: string | undefined, fallback: string) => {
+    throw new Error(msg || fallback);
+  };
+  const assert: any = (v: unknown, msg?: string) => v || assertFail(msg, `${String(v)} == true`);
+  Object.assign(assert, {
+    ok: assert,
+    equal: (a: unknown, b: unknown, m?: string) => a == b || assertFail(m, `${String(a)} == ${String(b)}`),
+    notEqual: (a: unknown, b: unknown, m?: string) => a != b || assertFail(m, `${String(a)} != ${String(b)}`),
+    strictEqual: (a: unknown, b: unknown, m?: string) => a === b || assertFail(m, `${String(a)} === ${String(b)}`),
+    notStrictEqual: (a: unknown, b: unknown, m?: string) => a !== b || assertFail(m, `${String(a)} !== ${String(b)}`),
+    deepEqual: (a: unknown, b: unknown, m?: string) => deepEq(a, b) || assertFail(m, "values are not deeply equal"),
+    deepStrictEqual: (a: unknown, b: unknown, m?: string) => deepEq(a, b) || assertFail(m, "values are not deeply equal"),
+    notDeepEqual: (a: unknown, b: unknown, m?: string) => !deepEq(a, b) || assertFail(m, "values are deeply equal"),
+    fail: (m?: string) => assertFail(m, "Failed"),
+  });
   const modules: Record<string, any> = {
     "crypto-js": CryptoJS,
-    chai: { expect },
+    chai: { expect, assert },
     uuid: { v4: uuid4 },
     ajv: Ajv,
     tv4,
+    lodash,
+    moment,
+    buffer: { Buffer },
+    xml2js,
+    "csv-parse/lib/sync": parseCsv,
+    "csv-parse/sync": { parse: parseCsv },
+    url: { URL, URLSearchParams, parse: (s: string) => new URL(s) },
+    querystring,
+    assert,
+    atob: (s: string) => atob(s),
+    btoa: (s: string) => btoa(s),
+    util: {
+      format: (...a: unknown[]) => a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "),
+      inspect: (o: unknown) => JSON.stringify(o, null, 2),
+      isArray: Array.isArray,
+    },
+  };
+  const unsupported: Record<string, string> = {
+    cheerio: "cheerio isn't available in Pulse. For XML or XHTML use xml2Json(pm.response.text()); for HTML, a regular expression.",
+    "postman-collection": "postman-collection isn't available in Pulse; use pm.request / pm.response instead.",
   };
   const requireShim = (name: string) => {
     if (has(modules, name)) return modules[name];
+    if (has(unsupported, name)) throw new Error(unsupported[name]);
     throw new Error(`Cannot find module '${name}'. Available in Pulse: ${Object.keys(modules).join(", ")}.`);
   };
 
@@ -977,7 +1189,7 @@ export function executeScript(input: SandboxInput, host: SandboxHost = {}): Prom
     const params = [
       "pm", "console", "expect", "require", "CryptoJS", "postman", "tests", "request", "responseBody",
       "responseCode", "responseHeaders", "responseTime", "environment", "globals", "data", "iteration",
-      "tv4", "Ajv",
+      "tv4", "Ajv", "_", "xml2Json", "Buffer", "cheerio",
     ];
     // eslint-disable-next-line no-new-func
     const f = new Function(...params, `return (async function(){\n${input.code}\n})();`);
@@ -1000,6 +1212,11 @@ export function executeScript(input: SandboxInput, host: SandboxHost = {}): Prom
       info.iteration ?? 0,
       tv4,
       Ajv,
+      lodash,
+      xml2Json,
+      Buffer,
+      // Referencing the cheerio global explains what to use instead.
+      new Proxy({}, { get: () => () => { throw new Error(unsupported.cheerio); } }),
     );
   } catch (err) {
     error = errMsg(err);

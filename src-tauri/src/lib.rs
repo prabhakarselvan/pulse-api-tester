@@ -4,6 +4,7 @@ mod commands;
 pub mod model;
 pub mod net;
 mod store;
+mod visualizer;
 
 use std::sync::Mutex;
 use store::Db;
@@ -16,6 +17,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // pm.visualizer pages, served with their own CSP (see visualizer.rs).
+        .register_uri_scheme_protocol("pulseviz", |_ctx, request| visualizer::respond(&request))
         .setup(|app| {
             // Open the SQLite database in the app data directory.
             let dir = app
@@ -35,6 +38,10 @@ pub fn run() {
             commands::list_cookies,
             commands::clear_cookies,
             commands::delete_cookie,
+            commands::cookies_for_url,
+            visualizer::set_visualization,
+            commands::set_cookie,
+            commands::remove_cookies_for_url,
             commands::cookies_enabled,
             commands::set_cookies_enabled,
             commands::write_file,

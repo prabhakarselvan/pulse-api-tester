@@ -495,6 +495,7 @@ fn finalize_single(
             enabled: true,
             key: k,
             value: v,
+            ..Default::default()
         });
     }
 
@@ -1752,8 +1753,8 @@ mod tests {
             method: "GET".into(),
             url: "https://example.com/search".into(),
             query_params: vec![
-                KeyValue { enabled: true, key: "q".into(), value: "rust lang".into() },
-                KeyValue { enabled: false, key: "skip".into(), value: "1".into() },
+                KeyValue { enabled: true, key: "q".into(), value: "rust lang".into(), ..Default::default() },
+                KeyValue { enabled: false, key: "skip".into(), value: "1".into(), ..Default::default() },
             ],
             headers: vec![],
             body: Body::default(),
@@ -1906,7 +1907,7 @@ mod tests {
     }
 
     fn pv(k: &str, v: &str) -> KeyValue {
-        KeyValue { enabled: true, key: k.into(), value: v.into() }
+        KeyValue { enabled: true, key: k.into(), value: v.into(), ..Default::default() }
     }
 
     #[test]
@@ -1917,7 +1918,7 @@ mod tests {
             "https://api.test:8443/users/42/posts/7?x=:id#:id"
         );
         // Unknown names and disabled rows are left alone; no path → unchanged.
-        let off = [KeyValue { enabled: false, key: "id".into(), value: "9".into() }];
+        let off = [KeyValue { enabled: false, key: "id".into(), value: "9".into(), ..Default::default() }];
         assert_eq!(apply_path_variables("https://h/u/:id/:other", &off), "https://h/u/:id/:other");
         assert_eq!(apply_path_variables("https://h:80", &vars), "https://h:80");
         // Through build_url, path vars and params combine.

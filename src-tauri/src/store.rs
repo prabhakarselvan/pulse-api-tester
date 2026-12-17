@@ -365,7 +365,7 @@ mod tests {
     use crate::model::Auth;
 
     fn kv(k: &str, v: &str) -> KeyValue {
-        KeyValue { enabled: true, key: k.into(), value: v.into() }
+        KeyValue { enabled: true, key: k.into(), value: v.into(), ..Default::default() }
     }
 
     #[test]

@@ -32,6 +32,28 @@ pub struct KeyValue {
     pub key: String,
     #[serde(default)]
     pub value: String,
+    /// Environment/global variables only: mask the value in the UI.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secret: bool,
+    /// Optional note shown next to the row (params, headers, variables).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Default for KeyValue {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            key: String::new(),
+            value: String::new(),
+            secret: false,
+            description: String::new(),
+        }
+    }
 }
 
 /// A single field in a multipart/form-data body.

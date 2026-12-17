@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Download, Radio, Search } from "lucide-react";
 import { openSearchPanel } from "@codemirror/search";
 import type { EditorView } from "@codemirror/view";
 import { save } from "@tauri-apps/plugin-dialog";
-import { writeFile } from "../lib/api";
+import { setVisualization, writeFile } from "../lib/api";
+import { renderVisualizerHtml, visualizationUrl } from "../lib/visualizer";
 import { useStore, type ResponseTab, type BodyView } from "../store";
 import type { HttpResponse, KeyValue } from "../lib/types";
 import { parseSoapFault, type SoapFault } from "../lib/soap";
@@ -16,6 +17,7 @@ import {
   statusColor,
 } from "../lib/format";
 import { CodeEditor } from "./CodeEditor";
+import { SetVariableFromSelection, type TextSelection } from "./SetVariable";
 import { NetworkPanel } from "./NetworkPanel";
 import { FlowPanel } from "./FlowPanel";
 import { WirePanel } from "./WirePanel";
@@ -40,6 +42,7 @@ export function ResponsePanel() {
   const setResponseTab = useStore((s) => s.setResponseTab);
   const testResults = useStore((s) => s.testResults);
   const diffArmed = useStore((s) => s.diffBaseline != null);
+  const hasViz = useStore((s) => s.visualizer != null);
 
   const cookieCount = response
     ? response.headers.filter((h) => h.key.toLowerCase() === "set-cookie").length
@@ -47,6 +50,7 @@ export function ResponsePanel() {
 
   const tabs: SegOption<ResponseTab>[] = [
     { value: "body", label: "Body" },
+    ...(hasViz || responseTab === "visualize" ? [{ value: "visualize" as const, label: "Visualize", badge: hasViz ? "•" : undefined }] : []),
     { value: "headers", label: "Headers", badge: response?.headers.length || undefined },
     { value: "cookies", label: "Cookies", badge: cookieCount || undefined },
     { value: "network", label: "Network" },
@@ -69,6 +73,7 @@ export function ResponsePanel() {
     if (responseTab === "profile") return <ProfilePanel />;
     if (responseTab === "tests") return <TestsPanel />;
     if (responseTab === "diff") return <DiffPanel />;
+    if (responseTab === "visualize") return <VisualizePanel />;
     if (loading) return <LoadingState />;
     if (error) return <ErrorState error={error} />;
     if (!response)
@@ -195,6 +200,9 @@ function ResponseBody({ res }: { res: HttpResponse }) {
   const lang = detectLang(res.contentType);
   const isImage = isImageType(res.contentType);
   const viewRef = useRef<EditorView | null>(null);
+  // Selected text in the body offers "Set as variable".
+  const [sel, setSel] = useState<TextSelection | null>(null);
+  const dismissSel = useCallback(() => setSel(null), []);
   const openFind = () => {
     const v = viewRef.current;
     if (v) {
@@ -270,10 +278,83 @@ function ResponseBody({ res }: { res: HttpResponse }) {
               onView={(v) => (viewRef.current = v)}
               value={prettyBody}
               lang={effectiveView === "pretty" ? lang : "text"}
+              onSelection={setSel}
             />
           </Panel>
         )}
       </div>
+      <SetVariableFromSelection sel={sel} onDismiss={dismissSel} />
+    </div>
+  );
+}
+
+/** pm.visualizer output, rendered in an isolated, sandboxed frame. */
+function VisualizePanel() {
+  const viz = useStore((s) => s.visualizer);
+  const [frame, setFrame] = useState<{ src?: string; srcDoc?: string; error?: string; limited?: boolean } | null>(null);
+
+  useEffect(() => {
+    if (!viz) return;
+    let cancelled = false;
+    setFrame(null);
+    (async () => {
+      let html: string;
+      try {
+        html = await renderVisualizerHtml(viz.template, viz.data);
+      } catch (e) {
+        if (!cancelled) setFrame({ error: e instanceof Error ? e.message : String(e) });
+        return;
+      }
+      try {
+        const id = await setVisualization(html);
+        if (!cancelled) setFrame({ src: visualizationUrl(id) });
+      } catch {
+        // Outside the app (or if the protocol is unavailable): static HTML still renders.
+        if (!cancelled) setFrame({ srcDoc: html, limited: true });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [viz]);
+
+  if (!viz) {
+    return (
+      <EmptyState
+        title="Nothing to visualize"
+        subtitle="Call pm.visualizer.set(template, data) in a post-response script to render the response your way (Handlebars template)."
+      />
+    );
+  }
+  if (frame?.error) {
+    return (
+      <div className="p-4">
+        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-400">
+          <div className="mb-1 font-semibold">The visualizer template has an error</div>
+          <pre className="whitespace-pre-wrap font-mono text-[11px]">{frame.error}</pre>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full flex-col gap-1.5 px-3 pb-3">
+      {frame?.limited && (
+        <div className="text-[11px] text-amber-600 dark:text-amber-400">
+          Showing the static HTML only — scripts in the template don't run here.
+        </div>
+      )}
+      {frame ? (
+        <iframe
+          title="Visualization"
+          // Opaque origin: the page can run its own scripts but can't reach the app.
+          sandbox="allow-scripts"
+          src={frame.src}
+          srcDoc={frame.srcDoc}
+          className="min-h-0 w-full flex-1 rounded-lg border border-slate-200 bg-white dark:border-white/[0.08]"
+        />
+      ) : (
+        <LoadingState />
+      )}
     </div>
   );
 }

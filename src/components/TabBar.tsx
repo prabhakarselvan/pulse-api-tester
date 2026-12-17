@@ -7,13 +7,11 @@ import { Spinner, cx } from "./ui";
 function tabLabel(req: HttpRequest): string {
   const url = req.url.trim();
   if (!url) return "New Request";
-  try {
-    const u = new URL(url.includes("://") ? url : `https://${url}`);
-    const path = u.pathname === "/" ? "" : u.pathname;
-    return u.host + path;
-  } catch {
-    return url;
-  }
+  // Host + path exactly as typed. Parsing with new URL() would show
+  // {{variables}} percent-encoded (%7B%7Bname%7D%7D).
+  const rest = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const hostPath = rest.split(/[?#]/)[0].replace(/\/$/, "");
+  return hostPath || url;
 }
 
 export function TabBar() {

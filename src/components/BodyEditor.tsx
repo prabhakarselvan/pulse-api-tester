@@ -15,6 +15,7 @@ import {
   type WsdlOperation,
 } from "../lib/soap";
 import { CodeEditor } from "./CodeEditor";
+import { useVarIndex } from "./useVarIndex";
 import {
   Button,
   EmptyState,
@@ -64,6 +65,7 @@ async function pickFile(): Promise<string | null> {
 }
 
 export function BodyEditor() {
+  const varIndex = useVarIndex();
   const body = useStore((s) => s.request.body);
   const method = useStore((s) => s.request.method);
   const patch = useStore((s) => s.patch);
@@ -176,6 +178,7 @@ export function BodyEditor() {
           <Panel className="h-full overflow-hidden">
             <CodeEditor
               value={body.raw}
+              variables={varIndex}
               onChange={(v) => setBody({ raw: v })}
               lang={body.mode as BodyLang}
               placeholder={RAW_PLACEHOLDER[body.mode] ?? "Raw body…"}
@@ -239,6 +242,7 @@ export function BodyEditor() {
               <Panel className="h-[calc(100%-1.5rem)] overflow-hidden">
                 <CodeEditor
                   value={body.raw}
+                  variables={varIndex}
                   onChange={(v) => setBody({ raw: v })}
                   lang="javascript"
                   placeholder={"query {\n  viewer { login }\n}"}
@@ -252,6 +256,7 @@ export function BodyEditor() {
               <Panel className="h-[calc(100%-1.5rem)] overflow-hidden">
                 <CodeEditor
                   value={body.graphqlVariables}
+                  variables={varIndex}
                   onChange={(v) => setBody({ graphqlVariables: v })}
                   lang="json"
                   placeholder={"{}"}
@@ -279,6 +284,7 @@ function SoapEditor({
   body: Body;
   setBody: (partial: Partial<Body>) => void;
 }) {
+  const varIndex = useVarIndex();
   const patch = useStore((s) => s.patch);
   const [wsdlOpen, setWsdlOpen] = useState(false);
 
@@ -322,6 +328,7 @@ function SoapEditor({
         <Panel className="h-full overflow-hidden">
           <CodeEditor
             value={body.soapEnvelope}
+            variables={varIndex}
             onChange={(v) => setBody({ soapEnvelope: v })}
             lang="xml"
             placeholder={emptyEnvelope(body.soapVersion)}

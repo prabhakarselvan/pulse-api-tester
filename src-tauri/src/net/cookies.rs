@@ -57,8 +57,12 @@ pub fn store(url: &Url, set_cookies: &[String], now_ms: i64) {
 }
 
 impl CookieJar {
-    pub fn cookie_header(&self, url: &Url, now_ms: i64) -> Option<String> {
-        let host = url.host_str()?.to_ascii_lowercase();
+    /// The unexpired cookies a request to `url` would carry, longest path first
+    /// (RFC 6265 §5.4 order).
+    pub fn matching(&self, url: &Url, now_ms: i64) -> Vec<&Cookie> {
+        let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+            return Vec::new();
+        };
         let is_secure = url.scheme() == "https";
         let req_path = {
             let p = url.path();
@@ -83,11 +87,15 @@ impl CookieJar {
                 domain_match(&host, &c.domain, c.host_only) && path_match(req_path, &c.path)
             })
             .collect();
+        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        matched
+    }
+
+    pub fn cookie_header(&self, url: &Url, now_ms: i64) -> Option<String> {
+        let matched = self.matching(url, now_ms);
         if matched.is_empty() {
             return None;
         }
-        // RFC 6265 §5.4: cookies with longer paths come first.
-        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
         Some(
             matched
                 .iter()
@@ -288,6 +296,30 @@ mod tests {
         assert!(path_match("/a", "/a"));
         assert!(!path_match("/ab", "/a"));
         assert!(path_match("/a/b", "/a/"));
+    }
+
+    #[test]
+    fn matching_lists_cookies_for_a_url_longest_path_first() {
+        let mut jar = CookieJar::default();
+        jar.store_from_response(
+            &u("https://api.example.com/v1/users"),
+            &[
+                "root=1; Path=/".to_string(),
+                "deep=2; Path=/v1".to_string(),
+                "wide=3; Domain=example.com; Path=/".to_string(),
+                "sec=4; Path=/; Secure".to_string(),
+            ],
+            0,
+        );
+        let names = |url: &str| -> Vec<String> {
+            jar.matching(&u(url), 0).iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(names("https://api.example.com/v1/x"), vec!["deep", "root", "wide", "sec"]);
+        // Secure cookies stay off plain http; host-only ones off other subdomains.
+        assert_eq!(names("http://api.example.com/"), vec!["root", "wide"]);
+        assert_eq!(names("https://www.example.com/"), vec!["wide"]);
+        // A URL without a host matches nothing (no panic).
+        assert!(jar.matching(&u("data:text/plain,hi"), 0).is_empty());
     }
 
     #[test]

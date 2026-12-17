@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Cookie as CookieIcon, RefreshCw, Trash2 } from "lucide-react";
 import * as api from "../lib/api";
 import type { Cookie } from "../lib/api";
-import { Button, EmptyState, IconButton, Panel, cx } from "./ui";
+import { BodyPortal, Button, cx, EmptyState, IconButton, Panel } from "./ui";
 
 /** Title-bar control: open the cookie jar manager. */
 export function CookieControl() {
@@ -68,6 +68,7 @@ function CookieModal({ onClose }: { onClose: () => void }) {
   const domains = Object.keys(byDomain).sort();
 
   return (
+    <BodyPortal>
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
       onClick={onClose}
@@ -184,5 +185,6 @@ function CookieModal({ onClose }: { onClose: () => void }) {
         </div>
       </Panel>
     </div>
+    </BodyPortal>
   );
 }

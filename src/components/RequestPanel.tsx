@@ -254,6 +254,7 @@ export function RequestPanel() {
               keyPlaceholder="param"
               valuePlaceholder="value"
               bulkEdit
+              descriptions
               varSuggestions={varSuggestions}
             />
             {(request.pathVariables?.length ?? 0) > 0 && (
@@ -272,6 +273,7 @@ export function RequestPanel() {
             keyPlaceholder="Header-Name"
             valuePlaceholder="value"
             bulkEdit
+            descriptions
             varSuggestions={varSuggestions}
           />
         )}

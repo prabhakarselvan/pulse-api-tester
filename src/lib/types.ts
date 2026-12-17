@@ -5,6 +5,10 @@ export interface KeyValue {
   enabled: boolean;
   key: string;
   value: string;
+  /** Environment/global variables: mask the value on screen. */
+  secret?: boolean;
+  /** Optional note shown with the row. */
+  description?: string;
 }
 
 export type BodyMode =

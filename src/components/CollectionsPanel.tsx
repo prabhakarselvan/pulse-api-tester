@@ -20,6 +20,9 @@ import { methodColor } from "../lib/format";
 import { defaultAuth } from "../lib/samples";
 import { AuthEditor } from "./RequestPanel";
 import { CodeEditor } from "./CodeEditor";
+import { insertSnippet, SnippetMenu } from "./Snippets";
+import { useVarIndex } from "./useVarIndex";
+import type { EditorView } from "@codemirror/view";
 import {
   Button,
   EmptyState,
@@ -69,6 +72,8 @@ function SettingsModal({
 }) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [scriptTab, setScriptTab] = useState<"pre" | "post">("pre");
+  const scriptView = useRef<EditorView | null>(null);
+  const varIndex = useVarIndex();
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<ContainerSettings>({
     auth: initial.auth ?? { ...defaultAuth(), kind: "inherit" },
@@ -130,6 +135,7 @@ function SettingsModal({
                   keyPlaceholder="variable"
                   valuePlaceholder="value"
                   bulkEdit
+                  secrets
                 />
               </div>
             )}
@@ -144,15 +150,29 @@ function SettingsModal({
                     value={scriptTab}
                     onChange={setScriptTab}
                   />
-                  <span className="text-[11px] text-slate-400">
-                    Runs for every request in {where}, before the request's own script.
-                  </span>
+                  <SnippetMenu
+                    phase={scriptTab}
+                    onPick={(code) =>
+                      insertSnippet(scriptView.current, code, (c) => {
+                        const cur = scriptTab === "pre" ? draft.preRequestScript : draft.postResponseScript;
+                        const next = (cur ? cur + "\n\n" : "") + c;
+                        set(scriptTab === "pre" ? { preRequestScript: next } : { postResponseScript: next });
+                      })
+                    }
+                  />
                 </div>
+                <span className="text-[11px] text-slate-400">
+                  Runs for every request in {where}, before the request's own script.
+                </span>
                 <Panel className="min-h-0 flex-1 overflow-hidden">
                   <CodeEditor
+                    key={scriptTab}
                     value={scriptTab === "pre" ? draft.preRequestScript : draft.postResponseScript}
                     onChange={(v) => set(scriptTab === "pre" ? { preRequestScript: v } : { postResponseScript: v })}
                     lang="javascript"
+                    scriptApi
+                    variables={varIndex}
+                    onView={(v) => (scriptView.current = v)}
                     placeholder={
                       scriptTab === "pre"
                         ? "// e.g. refresh a token for every request\n// pm.collectionVariables.set('ts', Date.now());"
@@ -795,8 +815,14 @@ function ImportModal({ onClose }: { onClose: () => void }) {
                 request(s)
                 {summary.environments > 0 && (
                   <>
+                    {", "}
+                    <b>{summary.environments}</b> environment(s)
+                  </>
+                )}
+                {(summary.globals ?? 0) > 0 && (
+                  <>
                     {" "}
-                    and <b>{summary.environments}</b> environment(s)
+                    and <b>{summary.globals}</b> global variable(s)
                   </>
                 )}
                 .

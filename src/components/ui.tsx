@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import clsx from "clsx";
-import { MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { Eye, EyeOff, Lock, LockOpen, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import type { KeyValue } from "../lib/types";
 import { emptyKV } from "../lib/samples";
 import { VarAutocomplete } from "./VarAutocomplete";
@@ -185,6 +185,52 @@ export function MenuButton({
           document.body,
         )}
     </>
+  );
+}
+
+// --- Overlays ----------------------------------------------------------------
+// Modals and dropdowns render into <body>. An ancestor with a backdrop-filter
+// (the title bar), transform or filter becomes the containing block for
+// position:fixed descendants, which would otherwise trap an overlay inside it.
+
+/** Render children directly into <body>. */
+export function BodyPortal({ children }: { children: React.ReactNode }) {
+  return createPortal(children, document.body);
+}
+
+/** A dropdown panel under `anchor` (right-aligned), in <body>, with a click-away backdrop. */
+export function AnchoredPanel({
+  anchor,
+  onClose,
+  className,
+  children,
+}: {
+  anchor: HTMLElement | null;
+  onClose: () => void;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      if (!anchor) return;
+      const r = anchor.getBoundingClientRect();
+      setPos({ top: r.bottom + 4, right: Math.max(8, window.innerWidth - r.right) });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [anchor]);
+  return createPortal(
+    <>
+      <div className="fixed inset-0 z-40" onClick={onClose} />
+      {pos && (
+        <div style={{ position: "fixed", top: pos.top, right: pos.right }} className={cx("z-50", className)}>
+          {children}
+        </div>
+      )}
+    </>,
+    document.body,
   );
 }
 
@@ -373,6 +419,8 @@ export function KeyValueEditor({
   valuePlaceholder = "Value",
   bulkEdit = false,
   varSuggestions,
+  secrets = false,
+  descriptions = false,
 }: {
   items: KeyValue[];
   onChange: (items: KeyValue[]) => void;
@@ -382,9 +430,16 @@ export function KeyValueEditor({
   bulkEdit?: boolean;
   /** When set, value cells get `{{variable}}` autocomplete from these names. */
   varSuggestions?: string[];
+  /** Variables: rows can be marked secret, which masks the value on screen. */
+  secrets?: boolean;
+  /** Offer a Description column (shown once any row has one, or on request). */
+  descriptions?: boolean;
 }) {
   const [bulk, setBulk] = useState(false);
   const [draft, setDraft] = useState("");
+  const [revealed, setRevealed] = useState<Set<number>>(new Set());
+  const [showDesc, setShowDesc] = useState(false);
+  const descVisible = descriptions && (showDesc || items.some((r) => r.description));
 
   const enterBulk = () => {
     setDraft(kvToText(items));
@@ -406,7 +461,14 @@ export function KeyValueEditor({
           value={draft}
           onChange={(e) => {
             setDraft(e.target.value);
-            onChange(kvFromText(e.target.value));
+            // Keep each row's secret flag and description across bulk edits.
+            const prev = new Map(items.map((r) => [r.key, r]));
+            onChange(
+              kvFromText(e.target.value).map((r) => {
+                const p = prev.get(r.key);
+                return p ? { ...r, ...(p.secret ? { secret: true } : {}), ...(p.description ? { description: p.description } : {}) } : r;
+              }),
+            );
           }}
           spellCheck={false}
           placeholder={`${keyPlaceholder}:${valuePlaceholder}\n// disabled line`}
@@ -436,14 +498,24 @@ export function KeyValueEditor({
 
   return (
     <div className="space-y-1">
-      {bulkEdit && (
-        <div className="flex justify-end">
-          <button
-            onClick={enterBulk}
-            className="no-drag text-[11px] text-indigo-500 transition hover:underline"
-          >
-            Bulk edit
-          </button>
+      {(bulkEdit || (descriptions && !descVisible)) && (
+        <div className="flex justify-end gap-3">
+          {descriptions && !descVisible && (
+            <button
+              onClick={() => setShowDesc(true)}
+              className="no-drag text-[11px] text-slate-400 transition hover:text-indigo-500 hover:underline"
+            >
+              Add descriptions
+            </button>
+          )}
+          {bulkEdit && (
+            <button
+              onClick={enterBulk}
+              className="no-drag text-[11px] text-indigo-500 transition hover:underline"
+            >
+              Bulk edit
+            </button>
+          )}
         </div>
       )}
       <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-white/[0.07]">
@@ -464,6 +536,7 @@ export function KeyValueEditor({
             <input
               value={row.key}
               placeholder={keyPlaceholder}
+              aria-label={keyPlaceholder}
               onChange={(e) => update(i, { key: e.target.value })}
               className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
             />
@@ -481,10 +554,49 @@ export function KeyValueEditor({
             ) : (
               <input
                 value={row.value}
+                type={row.secret && !revealed.has(i) ? "password" : "text"}
                 placeholder={valuePlaceholder}
+                aria-label={valuePlaceholder}
                 onChange={(e) => update(i, { value: e.target.value })}
+                spellCheck={false}
+                autoComplete="off"
                 className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
               />
+            )}
+            {descVisible && (
+              <input
+                value={row.description ?? ""}
+                placeholder="Description"
+                aria-label="Description"
+                onChange={(e) => update(i, { description: e.target.value })}
+                className="no-drag w-[28%] min-w-0 shrink-0 bg-transparent px-1 py-1 text-xs text-slate-500 outline-none placeholder:text-slate-400 dark:text-slate-400 dark:placeholder:text-slate-600"
+              />
+            )}
+            {secrets && !isBlank && row.secret && (
+              <IconButton
+                onClick={() =>
+                  setRevealed((r) => {
+                    const n = new Set(r);
+                    if (n.has(i)) n.delete(i);
+                    else n.add(i);
+                    return n;
+                  })
+                }
+                title={revealed.has(i) ? "Hide value" : "Show value"}
+                aria-label={revealed.has(i) ? "Hide value" : "Show value"}
+              >
+                {revealed.has(i) ? <EyeOff size={13} /> : <Eye size={13} />}
+              </IconButton>
+            )}
+            {secrets && !isBlank && (
+              <IconButton
+                onClick={() => update(i, { secret: !row.secret })}
+                title={row.secret ? "Secret — value is masked. Click to make it plain." : "Mark as secret (mask the value)"}
+                aria-label={row.secret ? "Make plain" : "Mark as secret"}
+                aria-pressed={!!row.secret}
+              >
+                {row.secret ? <Lock size={13} className="text-amber-500" /> : <LockOpen size={13} />}
+              </IconButton>
             )}
             {!isBlank ? (
               <IconButton onClick={() => remove(i)} aria-label="Remove">
