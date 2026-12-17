@@ -12,6 +12,7 @@ const SHORTCUTS: [string, string][] = [
   ["New tab", `${MOD} T`],
   ["Close tab", `${MOD} W`],
   ["Switch to tab 1–9", `${MOD} 1–9`],
+  ["Console", `${MOD} ${MOD === "⌘" ? "⌥" : "Alt"} C`],
   ["Variable autocomplete", "type {{"],
   ["This help", `${MOD} /`],
 ];

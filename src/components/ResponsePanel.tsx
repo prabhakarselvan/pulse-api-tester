@@ -59,7 +59,7 @@ export function ResponsePanel() {
       value: "tests",
       label: "Tests",
       badge: testResults.length
-        ? `${testResults.filter((t) => t.passed).length}/${testResults.length}`
+        ? `${testResults.filter((t) => t.passed && !t.skipped).length}/${testResults.filter((t) => !t.skipped).length}`
         : undefined,
     },
   ];

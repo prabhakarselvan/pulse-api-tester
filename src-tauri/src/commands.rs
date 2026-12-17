@@ -618,7 +618,9 @@ fn apply_vars(s: &str, vars: &HashMap<String, String>) -> String {
         let key = &after[..close];
         let tail = &after[close + 2..];
         let resolved = if key.starts_with('$') {
-            dynamic_var(key)
+            // The frontend generates most dynamic values (src/lib/dynamic.ts)
+            // and passes them in `vars`; built-ins cover paths that don't.
+            vars.get(key).cloned().or_else(|| dynamic_var(key))
         } else if !key.is_empty() && !key.contains("{{") {
             vars.get(key).cloned()
         } else {
@@ -773,8 +775,12 @@ mod tests {
             let n: u32 = apply_vars("{{$randomInt}}", &vars).parse().unwrap();
             assert!(n <= 1000, "randomInt out of range: {n}");
         }
-        // An unsupported dynamic name stays literal (honest "undefined" signal).
-        assert_eq!(apply_vars("{{$randomEmail}}", &vars), "{{$randomEmail}}");
+        // An unsupported dynamic name stays literal (honest "undefined" signal)…
+        assert_eq!(apply_vars("{{$randomWidget}}", &vars), "{{$randomWidget}}");
+        // …but a value the frontend generated for it is used.
+        let mut injected = HashMap::new();
+        injected.insert("$randomEmail".to_string(), "user1@example.com".to_string());
+        assert_eq!(apply_vars("{{$randomEmail}}", &injected), "user1@example.com");
     }
 
     #[test]

@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import clsx from "clsx";
-import { Plus, Trash2 } from "lucide-react";
+import { MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import type { KeyValue } from "../lib/types";
 import { emptyKV } from "../lib/samples";
 import { VarAutocomplete } from "./VarAutocomplete";
@@ -59,6 +60,131 @@ export function Button({
     >
       {children}
     </button>
+  );
+}
+
+export interface MenuItem {
+  label: string;
+  icon?: React.ReactNode;
+  onSelect: () => void;
+  /** Red text — for destructive actions. */
+  danger?: boolean;
+  /** If set, the first click arms the item (showing this label) and a second
+   *  click runs it — a confirm step without a dialog. */
+  confirmLabel?: string;
+  disabled?: boolean;
+}
+
+/** A "⋯" button that opens a small action menu. The menu is portaled to <body>
+ *  (fixed-positioned) so a scrolling sidebar can't clip it, flips upward near
+ *  the bottom edge, and closes on outside click, Escape, scroll or resize. */
+export function MenuButton({
+  items,
+  title = "More actions",
+  className,
+}: {
+  items: MenuItem[];
+  title?: string;
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [armed, setArmed] = useState<number | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const show = () => {
+    const r = btnRef.current?.getBoundingClientRect();
+    if (!r) return;
+    const width = 208;
+    const height = items.length * 30 + 10;
+    const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
+    const below = r.bottom + 4;
+    const top = below + height > window.innerHeight - 8 ? Math.max(8, r.top - height - 4) : below;
+    setPos({ left, top });
+    setArmed(null);
+    setOpen(true);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (e?: Event) => {
+      if (e && menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        title={title}
+        aria-label={title}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={() => (open ? setOpen(false) : show())}
+        className={cx(
+          "no-drag inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-200",
+          open && "bg-slate-100 text-slate-700 opacity-100 dark:bg-white/[0.06] dark:text-slate-200",
+          className,
+        )}
+      >
+        <MoreHorizontal size={14} />
+      </button>
+      {open &&
+        pos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            style={{ position: "fixed", left: pos.left, top: pos.top, width: 208 }}
+            className="z-50 rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-white/10 dark:bg-[#161a23]"
+          >
+            {items.map((it, i) => (
+              <button
+                key={it.label}
+                type="button"
+                role="menuitem"
+                disabled={it.disabled}
+                onClick={() => {
+                  if (it.confirmLabel && armed !== i) {
+                    setArmed(i);
+                    return;
+                  }
+                  setOpen(false);
+                  it.onSelect();
+                }}
+                className={cx(
+                  "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition disabled:opacity-40",
+                  it.danger
+                    ? "text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                    : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/[0.06]",
+                  armed === i && "bg-rose-50 font-semibold dark:bg-rose-500/10",
+                )}
+              >
+                <span className="inline-flex w-4 shrink-0 justify-center">{it.icon}</span>
+                {armed === i && it.confirmLabel ? it.confirmLabel : it.label}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }
 

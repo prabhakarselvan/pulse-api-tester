@@ -5,16 +5,12 @@
 // gets sent — same fields, same no-trim matching, same dynamic-var set.
 
 import type { Auth, Body, HttpRequest } from "./types";
+import { DYNAMIC_VARS as DYNAMIC_CATALOG } from "./dynamic";
 
-/** Postman dynamic variables Pulse resolves on send. Keep in sync with the
- *  `dynamic_var` match arms in src-tauri/src/commands.rs. */
-export const DYNAMIC_VARS = new Set([
-  "$guid",
-  "$randomUUID",
-  "$timestamp",
-  "$isoTimestamp",
-  "$randomInt",
-]);
+/** Every `{{$name}}` dynamic variable Pulse resolves on send: generated on the
+ *  frontend (./dynamic.ts) and passed to the backend, which also has built-in
+ *  fallbacks for the core few (`dynamic_var` in src-tauri/src/commands.rs). */
+export const DYNAMIC_VARS = new Set(DYNAMIC_CATALOG.map((d) => d.name));
 
 // Inner content between `{{` and `}}`, no trimming (the backend doesn't trim).
 const VAR_RE = /\{\{([^{}]+?)\}\}/g;
@@ -69,6 +65,9 @@ function bodyRefs(into: Set<string>, body: Body) {
   switch (body.mode) {
     case "json":
     case "text":
+    case "xml":
+    case "html":
+    case "javascript":
       pushRefs(into, body.raw);
       break;
     case "graphql":
@@ -95,6 +94,7 @@ export function collectVarRefs(req: HttpRequest): string[] {
   const refs = new Set<string>();
   pushRefs(refs, req.url, req.proxyUrl);
   for (const q of req.queryParams) if (q.enabled) pushRefs(refs, q.key, q.value);
+  for (const p of req.pathVariables ?? []) if (p.enabled) pushRefs(refs, p.value);
   for (const h of req.headers) if (h.enabled) pushRefs(refs, h.key, h.value);
   bodyRefs(refs, req.body);
   authRefs(refs, req.auth);

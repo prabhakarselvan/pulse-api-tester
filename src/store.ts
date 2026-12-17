@@ -7,6 +7,7 @@ import type {
   HistoryEntry,
   HttpRequest,
   HttpResponse,
+  KeyValue,
   NetworkInfo,
   SavedEnvironment,
   SavedRequest,
@@ -17,7 +18,39 @@ import { defaultRequest } from "./lib/samples";
 import { parsePostman } from "./lib/postman";
 import { parseOpenApi } from "./lib/openapi";
 import { resolveRequestAuth } from "./lib/authResolve";
-import { runScript, type LogLine, type TestResult } from "./lib/scripting";
+import {
+  runScript,
+  type LogLine,
+  type SandboxExecution,
+  type SandboxInfo,
+  type SandboxScopes,
+  type TestResult,
+} from "./lib/scripting";
+import { normalizeUrlParams } from "./lib/urlParams";
+
+/** One line in the session console: a request that went out, or a script log. */
+export interface ConsoleEntry {
+  id: number;
+  at: number;
+  kind: "request" | "log";
+  /** log/info/warn/error for logs; "error" for a failed request. */
+  level: string;
+  /** Log text, or the request line ("GET https://…"). */
+  text: string;
+  /** Where it came from, e.g. "Collection · pre-request" or "Login · tests". */
+  source?: string;
+  status?: number;
+  timeMs?: number;
+  /** Raw request (wire text) and response head/body, truncated. */
+  rawRequest?: string;
+  rawResponse?: string;
+}
+
+/** What a visualizer script produced for the last response. */
+export interface VisualizerOutput {
+  template: string;
+  data: unknown;
+}
 
 export type SidebarTab = "history" | "saved" | "collections" | "monitors";
 
@@ -155,6 +188,7 @@ export interface Tab {
   profile: ProfileState | null;
   testResults: TestResult[];
   scriptLogs: LogLine[];
+  visualizer: VisualizerOutput | null;
 }
 
 /** Tiny localStorage helper (persists simple UI prefs). */
@@ -187,10 +221,27 @@ interface State {
   setSidebarQuery: (q: string) => void;
 
   // Scripting.
+  /** Session-only environment values, used while no environment is selected. */
   scriptVars: Record<string, string>;
   testResults: TestResult[];
   scriptLogs: LogLine[];
-  applyScriptVars: (before: Record<string, string>, after: Record<string, string>) => Promise<void>;
+  /** pm.visualizer.set output for the active tab's last response. */
+  visualizer: VisualizerOutput | null;
+
+  // Global variables (Postman "Globals"), independent of the environment.
+  globals: KeyValue[];
+  setGlobals: (vars: KeyValue[]) => Promise<void>;
+
+  // Session console: every request sent and every script log, newest last.
+  consoleEntries: ConsoleEntry[];
+  consoleOpen: boolean;
+  setConsoleOpen: (open: boolean) => void;
+  clearConsole: () => void;
+
+  /** Variable scopes for a request in `collectionId` (or outside any collection). */
+  scopesFor: (collectionId?: string | null) => SandboxScopes;
+  /** Persist what scripts changed in globals, the collection and the environment. */
+  persistScopes: (before: SandboxScopes, after: SandboxScopes, collectionId?: string | null) => Promise<void>;
 
   // Tabs (workspace) — the flat fields below mirror the ACTIVE tab's live state.
   tabs: Tab[];
@@ -284,6 +335,23 @@ interface State {
   upsertCollection: (c: Collection) => Promise<Collection>;
   removeCollection: (id: string) => Promise<void>;
   addToCollection: (collectionId: string, name: string) => Promise<void>;
+  /** Copy a whole collection (fresh ids), named "<name> copy". */
+  duplicateCollection: (collectionId: string) => Promise<void>;
+  /** Create a folder at the collection root or inside `parentId`; returns its id. */
+  addFolder: (collectionId: string, parentId: string | null, name: string) => Promise<string | null>;
+  /** Save the current request as a new item in a collection (root or folder). */
+  saveToCollection: (collectionId: string, parentId: string | null, name: string) => Promise<void>;
+  /** Change collection-level settings (variables, scripts, docs, auth, name). */
+  updateCollection: (
+    collectionId: string,
+    partial: Partial<Pick<Collection, "name" | "auth" | "variables" | "description" | "preRequestScript" | "postResponseScript">>,
+  ) => Promise<void>;
+  /** Change a folder's settings (scripts, docs, auth). */
+  updateCollectionItem: (
+    collectionId: string,
+    itemId: string,
+    partial: Partial<Pick<CollectionItem, "auth" | "description" | "preRequestScript" | "postResponseScript">>,
+  ) => Promise<void>;
   // Per-item housekeeping (rename / duplicate / delete / folder auth).
   renameCollectionItem: (collectionId: string, itemId: string, name: string) => Promise<void>;
   duplicateCollectionItem: (collectionId: string, itemId: string) => Promise<void>;
@@ -327,6 +395,7 @@ const freshTab = (): Tab => ({
   profile: null,
   testResults: [],
   scriptLogs: [],
+  visualizer: null,
 });
 
 const flatFromTab = (t: Tab) => ({
@@ -345,6 +414,7 @@ const flatFromTab = (t: Tab) => ({
   profile: t.profile,
   testResults: t.testResults,
   scriptLogs: t.scriptLogs,
+  visualizer: t.visualizer ?? null,
 });
 
 // Realtime message helpers (module-level; no store access needed).
@@ -393,6 +463,99 @@ function persistMonitors(monitors: Monitor[]): void {
   }
 }
 
+/** Enabled, keyed rows of a variable list as a map. */
+export function kvMap(list: KeyValue[] | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const v of list ?? []) if (v.enabled && v.key) out[v.key] = v.value;
+  return out;
+}
+
+/** Apply a script's changes to a stored variable list: changed keys update (or
+ *  append) their row, removed keys drop it; untouched rows keep their place. */
+function mergeKv(list: KeyValue[] | undefined, before: Record<string, string>, after: Record<string, string>): KeyValue[] {
+  let rows = (list ?? []).map((v) => ({ ...v }));
+  for (const k of Object.keys(after)) {
+    if (after[k] === before[k]) continue;
+    const i = rows.findIndex((v) => v.key === k);
+    if (i >= 0) rows[i] = { ...rows[i], value: after[k], enabled: true };
+    else rows.push({ enabled: true, key: k, value: after[k] });
+  }
+  for (const k of Object.keys(before)) if (!(k in after)) rows = rows.filter((v) => v.key !== k);
+  return rows;
+}
+
+const sameMap = (a: Record<string, string>, b: Record<string, string>) => {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => b[k] === a[k]);
+};
+
+/** One flat map for substitution: narrowest scope wins. */
+export function flattenScopes(s: SandboxScopes): Record<string, string> {
+  return { ...s.globals, ...s.collection, ...s.environment, ...s.iterationData, ...s.local };
+}
+
+/** The folders from the collection root down to (not including) an item. */
+function ancestorFolders(items: CollectionItem[], itemId: string): CollectionItem[] | null {
+  for (const it of items) {
+    if (it.id === itemId) return [];
+    if (it.kind === "folder" && it.children?.length) {
+      const below = ancestorFolders(it.children, itemId);
+      if (below) return [it, ...below];
+    }
+  }
+  return null;
+}
+
+interface ScriptStep {
+  label: string;
+  code: string;
+}
+
+/** Pre-request and test scripts in Postman order: collection, then each folder
+ *  (outermost first), then the request itself. */
+function scriptChain(col: Collection | undefined, itemId: string | undefined, req: HttpRequest, name: string) {
+  const pre: ScriptStep[] = [];
+  const post: ScriptStep[] = [];
+  if (col) {
+    if (col.preRequestScript?.trim()) pre.push({ label: `${col.name} · collection pre-request`, code: col.preRequestScript });
+    if (col.postResponseScript?.trim()) post.push({ label: `${col.name} · collection tests`, code: col.postResponseScript });
+    for (const f of itemId ? ancestorFolders(col.items, itemId) ?? [] : []) {
+      if (f.preRequestScript?.trim()) pre.push({ label: `${f.name} · folder pre-request`, code: f.preRequestScript });
+      if (f.postResponseScript?.trim()) post.push({ label: `${f.name} · folder tests`, code: f.postResponseScript });
+    }
+  }
+  if (req.preRequestScript?.trim()) pre.push({ label: `${name || "Request"} · pre-request`, code: req.preRequestScript });
+  if (req.postResponseScript?.trim()) post.push({ label: `${name || "Request"} · tests`, code: req.postResponseScript });
+  return { pre, post };
+}
+
+const clip = (s: string | undefined, n = 64 * 1024) => (s && s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more characters)` : s ?? "");
+
+/** `items` with `child` appended inside folder `parentId`, or null if absent. */
+function insertInto(items: CollectionItem[], parentId: string, child: CollectionItem): CollectionItem[] | null {
+  let done = false;
+  const walk = (list: CollectionItem[]): CollectionItem[] =>
+    list.map((it) => {
+      if (!done && it.id === parentId && it.kind === "folder") {
+        done = true;
+        return { ...it, children: [...(it.children ?? []), child] };
+      }
+      return it.children?.length ? { ...it, children: walk(it.children) } : it;
+    });
+  const out = walk(items);
+  return done ? out : null;
+}
+
+/** A copy of a stored request ready for the editor: newer optional fields
+ *  defaulted, and params from older saves mirrored into the URL. */
+function prepareLoaded(r: HttpRequest): HttpRequest {
+  const c = structuredClone(r);
+  if (!Array.isArray(c.queryParams)) c.queryParams = [];
+  if (!Array.isArray(c.pathVariables)) c.pathVariables = [];
+  if (typeof c.url !== "string") c.url = "";
+  return normalizeUrlParams(c);
+}
+
 /** Flatten a collection tree into an ordered list of its requests. */
 function flattenRequests(
   items: CollectionItem[],
@@ -439,6 +602,7 @@ export const useStore = create<State>((set, get) => {
       profile: s.profile,
       testResults: s.testResults,
       scriptLogs: s.scriptLogs,
+      visualizer: s.visualizer,
     };
   };
   const commitActive = (): Tab[] =>
@@ -556,6 +720,113 @@ export const useStore = create<State>((set, get) => {
     const { rt, activeTabId } = get();
     if (rt.connId && rt.ownerTabId === activeTabId) void get().rtDisconnect();
   };
+
+  // --- Session console ------------------------------------------------------
+  let consoleSeq = 0;
+  type NewConsoleEntry = Omit<ConsoleEntry, "id" | "at">;
+  const addConsole = (entries: NewConsoleEntry[]) => {
+    if (!entries.length) return;
+    const now = Date.now();
+    const next = [...get().consoleEntries, ...entries.map((e) => ({ ...e, id: ++consoleSeq, at: now }))];
+    set({ consoleEntries: next.length > 500 ? next.slice(next.length - 500) : next });
+  };
+
+  // --- One request with its whole script chain (UI send and the runner) ------
+  interface ExecResult {
+    response: HttpResponse | null;
+    error: string | null;
+    tests: TestResult[];
+    logs: LogLine[];
+    scriptErrors: string[];
+    scopes: SandboxScopes;
+    execution: SandboxExecution;
+    visualizer: VisualizerOutput | null;
+    skipped: boolean;
+  }
+  const executeWithScripts = async (
+    request: HttpRequest,
+    opts: {
+      col?: Collection;
+      itemId?: string;
+      name: string;
+      scopes: SandboxScopes;
+      info: SandboxInfo;
+      historyRequest?: HttpRequest;
+    },
+  ): Promise<ExecResult> => {
+    let effective = structuredClone(request);
+    // Collection/folder-inherited auth resolves before any script sees it.
+    if (effective.auth.kind === "inherit") effective = resolveRequestAuth(effective, opts.col, opts.itemId);
+    let scopes = opts.scopes;
+    const tests: TestResult[] = [];
+    const logs: LogLine[] = [];
+    const scriptErrors: string[] = [];
+    const execution: SandboxExecution = {};
+    let visualizer: VisualizerOutput | null = null;
+    const out: NewConsoleEntry[] = [];
+    const chain = scriptChain(opts.col, opts.itemId, effective, opts.name);
+    // pm.sendRequest goes through the backend (no history), with the variables
+    // as they stand when the script started.
+    const hostSend = (r: HttpRequest) => api.probeRequest(r, flattenScopes(scopes));
+
+    const runStep = async (step: ScriptStep, phase: "pre" | "post", response: HttpResponse | null) => {
+      const r = await runScript(
+        { phase, code: step.code, request: effective, response, scopes, info: opts.info },
+        { sendRequest: hostSend },
+      );
+      if (phase === "pre") effective = r.request;
+      scopes = r.scopes;
+      tests.push(...r.tests);
+      logs.push(...r.logs);
+      for (const l of r.logs) out.push({ kind: "log", level: l.level, text: l.text, source: step.label });
+      if (r.error) {
+        scriptErrors.push(`${step.label}: ${r.error}`);
+        logs.push({ level: "error", text: `${step.label}: ${r.error}` });
+        out.push({ kind: "log", level: "error", text: r.error, source: step.label });
+      }
+      if (r.execution.skip) execution.skip = true;
+      if (r.execution.nextRequest !== undefined) execution.nextRequest = r.execution.nextRequest;
+      if (r.visualizer) visualizer = r.visualizer;
+    };
+
+    for (const step of chain.pre) await runStep(step, "pre", null);
+    if (execution.skip) {
+      out.push({ kind: "log", level: "info", text: "Skipped by pm.execution.skipRequest()", source: opts.name });
+      addConsole(out);
+      return { response: null, error: null, tests, logs, scriptErrors, scopes, execution, visualizer, skipped: true };
+    }
+
+    let response: HttpResponse | null = null;
+    let error: string | null = null;
+    const t0 = performance.now();
+    try {
+      response = await api.sendRequest(effective, flattenScopes(scopes), opts.historyRequest ?? request);
+      out.push({
+        kind: "request",
+        level: response.status >= 400 ? "warn" : "log",
+        text: `${effective.method} ${response.finalUrl}`,
+        source: opts.name,
+        status: response.status,
+        timeMs: response.timings.totalMs,
+        rawRequest: clip(response.rawRequest),
+        rawResponse: clip(`${response.rawResponseHead}\n${response.body ?? ""}`),
+      });
+    } catch (e) {
+      error = String(e);
+      out.push({
+        kind: "request",
+        level: "error",
+        text: `${effective.method} ${effective.url}`,
+        source: opts.name,
+        timeMs: performance.now() - t0,
+        rawResponse: error,
+      });
+    }
+    if (response) for (const step of chain.post) await runStep(step, "post", response);
+    addConsole(out);
+    return { response, error, tests, logs, scriptErrors, scopes, execution, visualizer, skipped: false };
+  };
+
   const first = freshTab();
 
   return {
@@ -685,48 +956,86 @@ export const useStore = create<State>((set, get) => {
       runnerState: { collectionName: col.name, running: true, total: flat.length, done: 0, results: [] },
     });
 
-    // Variables are threaded in-memory through the run (scripts can set them for
-    // later requests); the saved environment is NOT mutated.
-    let vars: Record<string, string> = { ...get().activeVars() };
+    // Variables are threaded in memory through the run (scripts can set them
+    // for later requests); saved environments, globals and collection
+    // variables are not changed by a run.
+    let scopes = get().scopesFor(col.id);
+    const env = get().envs.find((e) => e.id === get().activeEnvId);
     const results: RunnerResult[] = [];
+    let i = 0;
+    let steps = 0;
 
-    for (const item of flat) {
-      let effective = structuredClone(item.request);
-      // Collection/folder auth inheritance (resolve against this collection tree).
-      if (effective.auth.kind === "inherit") {
-        effective = resolveRequestAuth(effective, col, item.id);
+    while (i < flat.length) {
+      // pm.execution.setNextRequest can loop; stop a runaway run.
+      if (++steps > flat.length * 20) {
+        results.push({
+          id: `stop#${results.length}`,
+          name: "Run stopped",
+          method: "",
+          ok: false,
+          timeMs: 0,
+          testsPassed: 0,
+          testsFailed: 0,
+          error: "Stopped after too many setNextRequest jumps — check for a loop.",
+        });
+        break;
       }
+      const item = flat[i];
+      let next = i + 1;
       let status: number | undefined;
       let ok = false;
       let error: string | undefined;
-      let scriptError: string | undefined;
       let testsPassed = 0;
       let testsFailed = 0;
       const t0 = performance.now();
       try {
-        if (effective.preRequestScript && effective.preRequestScript.trim()) {
-          const r = await runScript("pre", effective.preRequestScript, effective, null, { ...vars });
-          effective = r.request;
-          vars = r.vars;
-          if (r.error) scriptError = `pre-script: ${r.error}`;
+        const r = await executeWithScripts(item.request, {
+          col,
+          itemId: item.id,
+          name: item.name,
+          scopes: { ...scopes, local: {} },
+          info: {
+            requestName: item.name,
+            requestId: item.id,
+            iteration: 0,
+            iterationCount: 1,
+            environmentName: env?.name,
+            collectionName: col.name,
+          },
+          historyRequest: item.request,
+        });
+        scopes = { ...r.scopes, local: {} };
+        testsPassed = r.tests.filter((t) => t.passed && !t.skipped).length;
+        testsFailed = r.tests.filter((t) => !t.passed).length;
+        if (r.skipped) {
+          ok = true;
+          error = "Skipped by a pre-request script";
+        } else if (r.response) {
+          status = r.response.status;
+          ok = r.response.status < 400 && testsFailed === 0;
+        } else {
+          error = r.error ?? "No response";
         }
-        const res = await api.sendRequest(effective, vars, item.request);
-        status = res.status;
-        ok = res.status < 400;
-        if (effective.postResponseScript && effective.postResponseScript.trim()) {
-          const r = await runScript("post", effective.postResponseScript, effective, res, { ...vars });
-          vars = r.vars;
-          testsPassed = r.tests.filter((t) => t.passed).length;
-          testsFailed = r.tests.filter((t) => !t.passed).length;
-          if (r.error) scriptError = `test error: ${r.error}`;
-          if (testsFailed > 0 || r.error) ok = false;
+        if (r.scriptErrors.length) {
+          ok = false;
+          error = error ?? r.scriptErrors[0];
+        }
+        const nr = r.execution.nextRequest;
+        if (nr === null) next = flat.length; // setNextRequest(null) ends the run
+        else if (nr !== undefined) {
+          const k = flat.findIndex((f) => f.name === nr || f.id === nr);
+          if (k >= 0) next = k;
+          else {
+            next = flat.length;
+            error = `setNextRequest: no request named "${nr}" — run stopped`;
+          }
         }
       } catch (e) {
         error = String(e);
         ok = false;
       }
       results.push({
-        id: item.id,
+        id: `${item.id}#${results.length}`,
         name: item.name,
         method: item.request.method,
         status,
@@ -734,13 +1043,16 @@ export const useStore = create<State>((set, get) => {
         timeMs: performance.now() - t0,
         testsPassed,
         testsFailed,
-        error: error ?? scriptError,
+        error,
       });
       // Bail if this run was superseded (closed, or a newer run started).
       if (runToken !== myToken) return;
       const cur = get().runnerState;
       if (!cur) return;
-      set({ runnerState: { ...cur, done: results.length, results: [...results] } });
+      set({
+        runnerState: { ...cur, done: results.length, total: Math.max(cur.total, results.length), results: [...results] },
+      });
+      i = next;
     }
     if (runToken !== myToken) return;
     const cur = get().runnerState;
@@ -837,52 +1149,42 @@ export const useStore = create<State>((set, get) => {
       responseTab: "body",
       testResults: [],
       scriptLogs: [],
+      visualizer: null,
     });
 
-    let effective = structuredClone(request);
-    // Resolve collection/folder-inherited auth before sending.
-    if (effective.auth.kind === "inherit") {
-      const src = get().collectionSource;
-      const col = src ? get().collections.find((c) => c.id === src.collectionId) : undefined;
-      effective = resolveRequestAuth(effective, col, src?.itemId);
-    }
-    let vars = get().activeVars();
-    const logs: LogLine[] = [];
-    const tests: TestResult[] = [];
+    const src = get().collectionSource;
+    const col = src ? get().collections.find((c) => c.id === src.collectionId) : undefined;
+    const env = get().envs.find((e) => e.id === get().activeEnvId);
+    const name = get().requestName || src?.itemName || "Request";
+    const before = get().scopesFor(col?.id);
+    // History records the ORIGINAL authored request (so replay re-runs scripts
+    // cleanly), not the pre-script-mutated one.
+    const r = await executeWithScripts(request, {
+      col,
+      itemId: src?.itemId,
+      name,
+      scopes: before,
+      info: {
+        requestName: name,
+        requestId: src?.itemId,
+        environmentName: env?.name,
+        collectionName: col?.name,
+      },
+      historyRequest: request,
+    });
+    // Scripts' changes to globals / collection / environment variables stick,
+    // as in Postman; local (pm.variables) values end with the request.
+    await get().persistScopes(before, r.scopes, col?.id);
 
-    // Pre-request script.
-    if (effective.preRequestScript && effective.preRequestScript.trim()) {
-      const before = vars;
-      const r = await runScript("pre", effective.preRequestScript, effective, null, { ...vars });
-      effective = r.request;
-      vars = r.vars;
-      logs.push(...r.logs);
-      if (r.error) logs.push({ level: "error", text: "Pre-request error: " + r.error });
-      await get().applyScriptVars(before, r.vars);
-    }
-
-    try {
-      // History records the ORIGINAL authored request (so replay re-runs scripts
-      // cleanly), not the pre-script-mutated `effective`.
-      const res = await api.sendRequest(effective, vars, request);
-
-      // Post-response script.
-      if (effective.postResponseScript && effective.postResponseScript.trim()) {
-        const before = vars;
-        const r = await runScript("post", effective.postResponseScript, effective, res, { ...vars });
-        logs.push(...r.logs);
-        tests.push(...r.tests);
-        if (r.error) logs.push({ level: "error", text: "Test error: " + r.error });
-        await get().applyScriptVars(before, r.vars);
-      }
-
-      if (reqTokens.get(tabId) === token) {
-        get().updateTab(tabId, { response: res, loading: false, testResults: tests, scriptLogs: logs });
-      }
-    } catch (e) {
-      if (reqTokens.get(tabId) === token) {
-        get().updateTab(tabId, { error: String(e), loading: false, testResults: tests, scriptLogs: logs });
-      }
+    if (reqTokens.get(tabId) === token) {
+      get().updateTab(tabId, {
+        response: r.response,
+        error: r.skipped ? "Not sent: a pre-request script called pm.execution.skipRequest()." : r.error,
+        loading: false,
+        testResults: r.tests,
+        scriptLogs: r.logs,
+        visualizer: r.visualizer,
+      });
     }
     get().refreshHistory();
     persistTabs();
@@ -900,10 +1202,14 @@ export const useStore = create<State>((set, get) => {
             // Merge over defaults, then re-assert that collection-shaped array
             // fields are arrays (guards a corrupted/tampered localStorage blob
             // from crashing the UI at `request.headers.filter(...)`).
-            const req = { ...defaultRequest(), ...(d.request || {}) };
+            let req = { ...defaultRequest(), ...(d.request || {}) };
             if (!Array.isArray(req.headers)) req.headers = [];
             if (!Array.isArray(req.queryParams)) req.queryParams = [];
+            if (!Array.isArray(req.pathVariables)) req.pathVariables = [];
             if (!req.body || typeof req.body !== "object") req.body = defaultRequest().body;
+            if (typeof req.url !== "string") req.url = "";
+            // Older tabs kept params outside the URL; mirror them into it.
+            req = normalizeUrlParams(req);
             const mode: RequestMode =
               d.requestMode === "ws" || d.requestMode === "sse" ? d.requestMode : "http";
             req.mode = mode;
@@ -984,6 +1290,11 @@ export const useStore = create<State>((set, get) => {
     } catch {
       /* ignore */
     }
+    try {
+      set({ globals: await api.getGlobals() });
+    } catch {
+      /* ignore */
+    }
   },
 
   refreshSaved: async () => {
@@ -1035,7 +1346,7 @@ export const useStore = create<State>((set, get) => {
     bumpToken(get().activeTabId);
     set({
       ...flatFromTab(freshTab()),
-      request: structuredClone(item.request),
+      request: prepareLoaded(item.request),
       requestMode: modeOf(item.request),
       activeId: item.id,
       requestName: item.name,
@@ -1048,7 +1359,7 @@ export const useStore = create<State>((set, get) => {
     bumpToken(get().activeTabId);
     set({
       ...flatFromTab(freshTab()),
-      request: structuredClone(entry.request),
+      request: prepareLoaded(entry.request),
       requestMode: modeOf(entry.request),
     });
     persistTabs();
@@ -1059,7 +1370,7 @@ export const useStore = create<State>((set, get) => {
     bumpToken(get().activeTabId);
     set({
       ...flatFromTab(freshTab()),
-      request: structuredClone(req),
+      request: prepareLoaded(req),
       requestMode: modeOf(req),
       requestName: name,
     });
@@ -1071,7 +1382,7 @@ export const useStore = create<State>((set, get) => {
     bumpToken(get().activeTabId);
     set({
       ...flatFromTab(freshTab()),
-      request: structuredClone(req),
+      request: prepareLoaded(req),
       requestMode: modeOf(req),
       requestName: source.itemName,
       collectionSource: source,
@@ -1139,6 +1450,79 @@ export const useStore = create<State>((set, get) => {
       children: [],
     };
     await get().upsertCollection({ ...col, items: [...col.items, item] });
+  },
+
+  duplicateCollection: async (collectionId) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    const reId = (it: CollectionItem): CollectionItem => ({
+      ...structuredClone(it),
+      id: crypto.randomUUID(),
+      children: (it.children ?? []).map(reId),
+    });
+    await get().upsertCollection({
+      ...structuredClone(col),
+      id: "",
+      name: `${col.name} copy`,
+      items: col.items.map(reId),
+      createdAt: 0,
+      updatedAt: 0,
+    });
+  },
+
+  addFolder: async (collectionId, parentId, name) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return null;
+    const folder: CollectionItem = {
+      id: crypto.randomUUID(),
+      name: name.trim() || "New folder",
+      kind: "folder",
+      children: [],
+    };
+    const items = parentId ? insertInto(col.items, parentId, folder) : [...col.items, folder];
+    if (!items) return null;
+    await get().upsertCollection({ ...col, items });
+    return folder.id;
+  },
+
+  saveToCollection: async (collectionId, parentId, name) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) throw new Error("That collection no longer exists.");
+    const clean = name.trim() || "Request";
+    const request = { ...structuredClone(get().request), mode: get().requestMode };
+    const item: CollectionItem = { id: crypto.randomUUID(), name: clean, kind: "request", request, children: [] };
+    const items = parentId ? insertInto(col.items, parentId, item) : [...col.items, item];
+    if (!items) throw new Error("That folder no longer exists.");
+    await get().upsertCollection({ ...col, items });
+    // The tab now edits that collection item, so Save updates it in place.
+    set({
+      requestName: clean,
+      activeId: null,
+      collectionSource: { collectionId, itemId: item.id, itemName: clean, collectionName: col.name },
+    });
+    persistTabs();
+  },
+
+  updateCollection: async (collectionId, partial) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    await get().upsertCollection({ ...col, ...partial });
+  },
+
+  updateCollectionItem: async (collectionId, itemId, partial) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    let found = false;
+    const walk = (list: CollectionItem[]): CollectionItem[] =>
+      list.map((it) => {
+        if (it.id === itemId) {
+          found = true;
+          return { ...it, ...partial };
+        }
+        return it.children?.length ? { ...it, children: walk(it.children) } : it;
+      });
+    const items = walk(col.items);
+    if (found) await get().upsertCollection({ ...col, items });
   },
 
   renameCollectionItem: async (collectionId, itemId, name) => {
@@ -1317,55 +1701,54 @@ export const useStore = create<State>((set, get) => {
     }
   },
 
-  activeVars: () => {
-    const env = get().envs.find((e) => e.id === get().activeEnvId);
-    const map: Record<string, string> = {};
-    if (env) {
-      for (const v of env.variables) {
-        if (v.enabled && v.key) map[v.key] = v.value;
-      }
-    }
-    Object.assign(map, get().scriptVars); // script-set vars override env
-    return map;
+  /** Every variable a request in the current tab can see, flattened. */
+  activeVars: () => flattenScopes(get().scopesFor(get().collectionSource?.collectionId)),
+
+  scopesFor: (collectionId) => {
+    const s = get();
+    const col = collectionId ? s.collections.find((c) => c.id === collectionId) : undefined;
+    const env = s.envs.find((e) => e.id === s.activeEnvId);
+    return {
+      globals: kvMap(s.globals),
+      collection: kvMap(col?.variables),
+      // With no environment selected, scripts write to a session-only scope.
+      environment: env ? kvMap(env.variables) : { ...s.scriptVars },
+      local: {},
+      iterationData: {},
+    };
   },
 
-  applyScriptVars: async (before, after) => {
-    const env = get().envs.find((e) => e.id === get().activeEnvId);
-    if (env) {
-      // With an active environment, persist changes there (single source of
-      // truth — avoids a scriptVars overlay leaking across env switches).
-      let changed = false;
-      let variables = env.variables.map((v) => ({ ...v }));
-      for (const k of Object.keys(after)) {
-        if (after[k] === before[k]) continue;
-        const idx = variables.findIndex((v) => v.key === k);
-        if (idx >= 0) {
-          if (variables[idx].value !== after[k]) {
-            variables[idx].value = after[k];
-            changed = true;
-          }
-        } else {
-          variables.push({ enabled: true, key: k, value: after[k] });
-          changed = true;
-        }
+  persistScopes: async (before, after, collectionId) => {
+    if (!sameMap(before.globals, after.globals)) {
+      await get().setGlobals(mergeKv(get().globals, before.globals, after.globals));
+    }
+    if (collectionId && !sameMap(before.collection, after.collection)) {
+      const col = get().collections.find((c) => c.id === collectionId);
+      if (col) {
+        await get().upsertCollection({ ...col, variables: mergeKv(col.variables, before.collection, after.collection) });
       }
-      // Deletions (unset).
-      for (const k of Object.keys(before)) {
-        if (!(k in after)) {
-          const n = variables.length;
-          variables = variables.filter((v) => v.key !== k);
-          if (variables.length !== n) changed = true;
-        }
-      }
-      if (changed) await get().upsertEnv({ ...env, variables }); // await → serialize pre/post writes
-    } else {
-      // No active environment: keep a session-only variable scope.
-      const next = { ...get().scriptVars };
-      for (const k of Object.keys(before)) if (!(k in after)) delete next[k];
-      for (const k of Object.keys(after)) if (after[k] !== before[k]) next[k] = after[k];
-      set({ scriptVars: next });
+    }
+    if (!sameMap(before.environment, after.environment)) {
+      const env = get().envs.find((e) => e.id === get().activeEnvId);
+      if (env) await get().upsertEnv({ ...env, variables: mergeKv(env.variables, before.environment, after.environment) });
+      else set({ scriptVars: { ...after.environment } });
     }
   },
+
+  globals: [],
+  setGlobals: async (vars) => {
+    set({ globals: vars });
+    try {
+      await api.setGlobals(vars);
+    } catch (e) {
+      console.error("setGlobals failed:", e);
+    }
+  },
+
+  consoleEntries: [],
+  consoleOpen: false,
+  setConsoleOpen: (open) => set({ consoleOpen: open }),
+  clearConsole: () => set({ consoleEntries: [] }),
 
   // --- Profiler ---
   runProfile: async (n, concurrency = 1) => {

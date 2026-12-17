@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ClipboardPaste, Code2, FilePlus, Radio, Save, Send } from "lucide-react";
-import { useStore, type BuilderTab } from "../store";
-import type { Auth, SavedEnvironment } from "../lib/types";
+import { kvMap, useStore, type BuilderTab } from "../store";
+import { paramsFromUrl, syncPathVariables, urlFromParams } from "../lib/urlParams";
+import type { Auth, CollectionItem, KeyValue, SavedEnvironment } from "../lib/types";
 import { methodColor } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
 import { oauth2Token } from "../lib/api";
@@ -50,13 +51,22 @@ export function RequestPanel() {
   const envs = useStore((s) => s.envs);
   const activeEnvId = useStore((s) => s.activeEnvId);
   const scriptVars = useStore((s) => s.scriptVars);
+  const globals = useStore((s) => s.globals);
+  const collections = useStore((s) => s.collections);
   const activeEnv = envs.find((e) => e.id === activeEnvId);
-  const varMap = useMemo(() => {
-    const map: Record<string, string> = {};
-    if (activeEnv) for (const v of activeEnv.variables) if (v.enabled && v.key) map[v.key] = v.value;
-    Object.assign(map, scriptVars);
-    return map;
-  }, [activeEnv, scriptVars]);
+  const sourceCollection = collectionSource
+    ? collections.find((c) => c.id === collectionSource.collectionId)
+    : undefined;
+  // Everything a {{name}} can resolve to here: globals < collection <
+  // environment (or the session scope when no environment is selected).
+  const varMap = useMemo(
+    () => ({
+      ...kvMap(globals),
+      ...kvMap(sourceCollection?.variables),
+      ...(activeEnv ? kvMap(activeEnv.variables) : scriptVars),
+    }),
+    [globals, sourceCollection, activeEnv, scriptVars],
+  );
   const undef = useMemo(() => undefinedVars(request, varMap), [request, varMap]);
   // Names offered by the URL `{{…}}` autocomplete: env/script vars + dynamics.
   const varSuggestions = useMemo(() => {
@@ -169,7 +179,15 @@ export function RequestPanel() {
           )}
           <VarAutocomplete
             value={request.url}
-            onValueChange={(url) => patch({ url })}
+            // The URL text stays exactly as typed; the Params table and path
+            // variables follow it (Postman-style two-way sync).
+            onValueChange={(url) =>
+              patch({
+                url,
+                queryParams: paramsFromUrl(url, request.queryParams),
+                pathVariables: syncPathVariables(url, request.pathVariables),
+              })
+            }
             onEnter={primaryAction}
             suggestions={varSuggestions}
             placeholder={
@@ -229,14 +247,23 @@ export function RequestPanel() {
       {/* Tab content */}
       <div className="min-h-0 flex-1 overflow-auto">
         {builderTab === "params" && (
-          <KeyValueEditor
-            items={request.queryParams}
-            onChange={(queryParams) => patch({ queryParams })}
-            keyPlaceholder="param"
-            valuePlaceholder="value"
-            bulkEdit
-            varSuggestions={varSuggestions}
-          />
+          <div className="space-y-4">
+            <KeyValueEditor
+              items={request.queryParams}
+              onChange={(queryParams) => patch({ queryParams, url: urlFromParams(request.url, queryParams) })}
+              keyPlaceholder="param"
+              valuePlaceholder="value"
+              bulkEdit
+              varSuggestions={varSuggestions}
+            />
+            {(request.pathVariables?.length ?? 0) > 0 && (
+              <PathVariablesEditor
+                rows={request.pathVariables ?? []}
+                onChange={(pathVariables) => patch({ pathVariables })}
+                suggestions={varSuggestions}
+              />
+            )}
+          </div>
         )}
         {builderTab === "headers" && (
           <KeyValueEditor
@@ -741,11 +768,60 @@ function Field({
   );
 }
 
+/** Values for the URL's `:name` path segments. Names come from the URL (edit
+ *  them there); only values are typed here. */
+function PathVariablesEditor({
+  rows,
+  onChange,
+  suggestions,
+}: {
+  rows: KeyValue[];
+  onChange: (rows: KeyValue[]) => void;
+  suggestions: string[];
+}) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-baseline justify-between">
+        <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+          Path variables
+        </h3>
+        <span className="text-[11px] text-slate-400">From :name segments in the URL</span>
+      </div>
+      <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-white/[0.07]">
+        {rows.map((row, i) => (
+          <div
+            key={row.key}
+            className="flex items-center gap-2 border-b border-slate-100 px-2 py-1 last:border-0 dark:border-white/[0.05]"
+          >
+            <span className="w-40 shrink-0 truncate px-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+              :{row.key}
+            </span>
+            <VarAutocomplete
+              value={row.value}
+              onValueChange={(value) => onChange(rows.map((r, n) => (n === i ? { ...r, value } : r)))}
+              suggestions={suggestions}
+              placeholder="value"
+              ariaLabel={`Value for :${row.key}`}
+              spellCheck={false}
+              className="no-drag w-full bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** The amber "undefined variable" bar. When an environment is active, each
  *  missing `{{var}}` is a button that defines it inline — fix it and keep
  *  testing without opening the environment editor. */
 function UndefinedVarBar({ names, activeEnv }: { names: string[]; activeEnv?: SavedEnvironment }) {
   const upsertEnv = useStore((s) => s.upsertEnv);
+  const globals = useStore((s) => s.globals);
+  const setGlobals = useStore((s) => s.setGlobals);
+  // Where a value typed here goes: the active environment, else Globals (which
+  // always apply), so the fix works even with no environment selected.
+  const target = activeEnv ? activeEnv.name : "Globals";
   const [editing, setEditing] = useState<string | null>(null);
   const [val, setVal] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -757,12 +833,16 @@ function UndefinedVarBar({ names, activeEnv }: { names: string[]; activeEnv?: Sa
   }, [editing]);
 
   const save = async () => {
-    if (!activeEnv || !editing) return;
-    const vars = activeEnv.variables.slice();
-    const idx = vars.findIndex((v) => v.key === editing);
-    if (idx >= 0) vars[idx] = { ...vars[idx], value: val, enabled: true };
-    else vars.push({ enabled: true, key: editing, value: val });
-    await upsertEnv({ ...activeEnv, variables: vars });
+    if (!editing) return;
+    const upsert = (list: KeyValue[]) => {
+      const vars = list.slice();
+      const idx = vars.findIndex((v) => v.key === editing);
+      if (idx >= 0) vars[idx] = { ...vars[idx], value: val, enabled: true };
+      else vars.push({ enabled: true, key: editing, value: val });
+      return vars;
+    };
+    if (activeEnv) await upsertEnv({ ...activeEnv, variables: upsert(activeEnv.variables) });
+    else await setGlobals(upsert(globals));
     setEditing(null);
   };
 
@@ -804,23 +884,25 @@ function UndefinedVarBar({ names, activeEnv }: { names: string[]; activeEnv?: Sa
               <span className="text-amber-700/70 dark:text-amber-200/60"> — click to set: </span>
             </>
           ) : (
-            <>No environment selected — pick one in the top bar. Unresolved: </>
+            <>
+              No environment selected
+              <span className="text-amber-700/70 dark:text-amber-200/60">
+                {" "}
+                — pick one in the top bar, or click to set as a global:{" "}
+              </span>
+            </>
           )}
           <span className="inline-flex flex-wrap gap-1 align-middle">
-            {names.slice(0, 8).map((n) =>
-              activeEnv ? (
-                <button
-                  key={n}
-                  onClick={() => setEditing(n)}
-                  title={`Define ${n} in ${activeEnv.name}`}
-                  className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono underline-offset-2 hover:bg-amber-500/25 hover:underline"
-                >
-                  {`{{${n}}}`}
-                </button>
-              ) : (
-                <span key={n} className="font-mono">{`{{${n}}}`}</span>
-              ),
-            )}
+            {names.slice(0, 8).map((n) => (
+              <button
+                key={n}
+                onClick={() => setEditing(n)}
+                title={`Define ${n} in ${target}`}
+                className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono underline-offset-2 hover:bg-amber-500/25 hover:underline"
+              >
+                {`{{${n}}}`}
+              </button>
+            ))}
             {names.length > 8 && <span className="opacity-70">+{names.length - 8} more</span>}
           </span>
         </div>
@@ -837,8 +919,28 @@ function SaveControl() {
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const request = useStore((s) => s.request);
   const saveCurrent = useStore((s) => s.saveCurrent);
+  const saveToCollection = useStore((s) => s.saveToCollection);
   const updateCollectionRequest = useStore((s) => s.updateCollectionRequest);
   const source = useStore((s) => s.collectionSource);
+  const collections = useStore((s) => s.collections);
+  // Where a new save goes: "" = Saved requests, "c:<id>" = a collection's top
+  // level, "f:<collectionId>:<folderId>" = inside a folder.
+  const [location, setLocation] = useState("");
+  const locations = useMemo(() => {
+    const out: { value: string; label: string }[] = [];
+    const walk = (colId: string, items: CollectionItem[], depth: number, path: string) => {
+      for (const it of items) {
+        if (it.kind !== "folder") continue;
+        out.push({ value: `f:${colId}:${it.id}`, label: `${"  ".repeat(depth)}${path} / ${it.name}` });
+        walk(colId, it.children ?? [], depth + 1, `${path} / ${it.name}`);
+      }
+    };
+    for (const c of collections) {
+      out.push({ value: `c:${c.id}`, label: c.name });
+      walk(c.id, c.items, 1, c.name);
+    }
+    return out;
+  }, [collections]);
 
   const clearTimer = () => {
     if (closeTimer.current) {
@@ -869,6 +971,8 @@ function SaveControl() {
     }
     setName(def);
     setMsg(null);
+    // Default to where this request came from, else the Saved list.
+    setLocation(source ? `c:${source.collectionId}` : "");
     setOpen(true);
   };
 
@@ -906,7 +1010,13 @@ function SaveControl() {
   const update = () => run(() => updateCollectionRequest(), "Updated in collection");
   const saveNew = () => {
     if (!name.trim()) return;
-    run(() => saveCurrent(name), "Saved");
+    if (!location) {
+      run(() => saveCurrent(name), "Saved");
+      return;
+    }
+    const [kind, colId, folderId] = location.split(":");
+    const target = locations.find((l) => l.value === location)?.label.trim() ?? "collection";
+    run(() => saveToCollection(colId, kind === "f" ? folderId : null, name), `Saved to ${target}`);
   };
 
   return (
@@ -960,6 +1070,17 @@ function SaveControl() {
                 }}
                 placeholder="Request name"
               />
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Save to</span>
+                <Select value={location} onChange={(e) => setLocation(e.target.value)} aria-label="Save to">
+                  <option value="">Saved requests (no collection)</option>
+                  {locations.map((l) => (
+                    <option key={l.value} value={l.value}>
+                      {l.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
               {msg && (
                 <div className={cx("text-xs", msg.ok ? "text-emerald-500" : "text-rose-500")}>
                   {msg.text}

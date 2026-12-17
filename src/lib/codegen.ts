@@ -2,25 +2,56 @@
 
 import type { HttpRequest, KeyValue } from "./types";
 import { defaultRequest } from "./samples";
+import { applyPathVariables, composeQuery, normalizeUrlParams, splitUrl } from "./urlParams";
 
 // --- shared helpers --------------------------------------------------------
 
+/** The URL as Pulse sends it: path variables applied, params the URL doesn't
+ *  already carry appended, and a query-string API key added. */
 export function fullUrl(req: HttpRequest): string {
   const raw = req.url.trim();
-  const base = raw.includes("://") ? raw : `https://${raw}`;
-  let url: URL;
-  try {
-    url = new URL(base);
-  } catch {
-    return raw;
-  }
-  for (const p of req.queryParams) {
-    if (p.enabled && p.key) url.searchParams.append(p.key, p.value);
-  }
+  const withScheme = raw.includes("://") ? raw : `https://${raw}`;
+  let url = normalizeUrlParams({ ...req, url: withScheme }).url;
+  url = applyPathVariables(url, req.pathVariables);
   if (req.auth.kind === "apikey" && req.auth.apiKeyIn === "query" && req.auth.apiKeyName) {
-    url.searchParams.append(req.auth.apiKeyName, req.auth.apiKeyValue);
+    const { base, query, hash } = splitUrl(url);
+    const add = composeQuery([{ enabled: true, key: req.auth.apiKeyName, value: req.auth.apiKeyValue }]);
+    url = `${base}?${query ? `${query}&${add}` : add}${hash}`;
   }
-  return url.toString();
+  try {
+    return new URL(url).toString();
+  } catch {
+    return url;
+  }
+}
+
+/** Drop // and /* *\/ comments outside strings, as Pulse does before sending. */
+export function stripJsonComments(src: string): string {
+  if (!src.includes("//") && !src.includes("/*")) return src;
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+    } else if (c === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      if (i < src.length) out += "\n";
+    } else if (c === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < src.length && !(src[i - 1] === "*" && src[i] === "/")) i++;
+    } else out += c;
+  }
+  return out;
 }
 
 /** Effective header list including auth + a default content-type. */
@@ -68,6 +99,12 @@ function defaultContentType(req: HttpRequest): string | null {
       return "application/json";
     case "text":
       return "text/plain";
+    case "xml":
+      return "application/xml";
+    case "html":
+      return "text/html";
+    case "javascript":
+      return "application/javascript";
     case "form":
       return "application/x-www-form-urlencoded";
     case "soap": {
@@ -89,7 +126,11 @@ export function bodyText(req: HttpRequest): string {
   const b = req.body;
   switch (b.mode) {
     case "json":
+      return stripJsonComments(b.raw);
     case "text":
+    case "xml":
+    case "html":
+    case "javascript":
       return b.raw;
     case "graphql":
       return JSON.stringify({

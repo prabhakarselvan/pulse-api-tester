@@ -1,69 +1,184 @@
-import { useState, useRef, useEffect } from "react";
+import { createContext, useContext, useState, useRef, useEffect } from "react";
 import {
   ChevronDown,
   ChevronRight,
   Copy,
   Folder,
   FolderPlus,
-  KeyRound,
   Pencil,
   Play,
   Plus,
+  Settings2,
   Trash2,
   Upload,
 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useStore, type ImportSummary } from "../store";
 import { readTextFile, fetchText } from "../lib/api";
-import type { Auth, Collection, CollectionItem } from "../lib/types";
+import type { Auth, Collection, CollectionItem, KeyValue } from "../lib/types";
 import { methodColor } from "../lib/format";
 import { defaultAuth } from "../lib/samples";
 import { AuthEditor } from "./RequestPanel";
-import { Button, EmptyState, IconButton, Panel, Segmented, Spinner, cx } from "./ui";
+import { CodeEditor } from "./CodeEditor";
+import {
+  Button,
+  EmptyState,
+  IconButton,
+  KeyValueEditor,
+  MenuButton,
+  Panel,
+  Segmented,
+  Spinner,
+  cx,
+  type MenuItem,
+  type SegOption,
+} from "./ui";
 
-/** Modal for editing a collection's or folder's inheritable auth. */
-function AuthModal({
-  title,
+/** Settings a collection or folder can carry. */
+interface ContainerSettings {
+  auth: Auth;
+  variables: KeyValue[];
+  preRequestScript: string;
+  postResponseScript: string;
+  description: string;
+}
+type SettingsTab = "auth" | "variables" | "scripts" | "docs";
+
+/** True when a collection/folder has anything set worth flagging in the tree. */
+function hasSettings(x: { auth?: Auth; variables?: KeyValue[]; preRequestScript?: string; postResponseScript?: string }) {
+  const authSet = !!x.auth && x.auth.kind !== "none" && x.auth.kind !== "inherit";
+  return authSet || (x.variables?.length ?? 0) > 0 || !!x.preRequestScript?.trim() || !!x.postResponseScript?.trim();
+}
+
+/** Collection or folder settings: inherited auth, collection variables,
+ *  scripts that run for every request inside, and markdown docs. */
+function SettingsModal({
+  kind,
+  name,
   initial,
+  initialTab = "auth",
   onSave,
   onClose,
 }: {
-  title: string;
-  initial: Auth | undefined;
-  onSave: (auth: Auth) => void;
+  kind: "collection" | "folder";
+  name: string;
+  initial: Partial<ContainerSettings>;
+  initialTab?: SettingsTab;
+  onSave: (s: ContainerSettings) => Promise<void> | void;
   onClose: () => void;
 }) {
-  const [draft, setDraft] = useState<Auth>(initial ?? { ...defaultAuth(), kind: "inherit" });
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [scriptTab, setScriptTab] = useState<"pre" | "post">("pre");
+  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState<ContainerSettings>({
+    auth: initial.auth ?? { ...defaultAuth(), kind: "inherit" },
+    variables: initial.variables ?? [],
+    preRequestScript: initial.preRequestScript ?? "",
+    postResponseScript: initial.postResponseScript ?? "",
+    description: initial.description ?? "",
+  });
+  const set = (p: Partial<ContainerSettings>) => setDraft((d) => ({ ...d, ...p }));
+  const where = kind === "collection" ? "this collection" : "this folder";
+  const tabs: SegOption<SettingsTab>[] = [
+    { value: "auth", label: "Auth", badge: draft.auth.kind !== "none" && draft.auth.kind !== "inherit" ? "•" : undefined },
+    ...(kind === "collection"
+      ? [{ value: "variables" as const, label: "Variables", badge: draft.variables.filter((v) => v.key).length || undefined }]
+      : []),
+    { value: "scripts", label: "Scripts", badge: draft.preRequestScript.trim() || draft.postResponseScript.trim() ? "•" : undefined },
+    { value: "docs", label: "Docs", badge: draft.description.trim() ? "•" : undefined },
+  ];
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      await onSave(draft);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
       onClick={onClose}
     >
-      <Panel className="w-[34rem] max-w-[92vw] p-4 shadow-2xl" >
-        <div onClick={(e) => e.stopPropagation()} className="space-y-3">
-          <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">{title}</div>
-          <p className="text-[11px] text-slate-400">
-            Requests inside this {title.toLowerCase().includes("folder") ? "folder" : "collection"} with
-            auth set to <b>Inherit from parent</b> will use this.
-          </p>
-          <div className="max-h-[60vh] overflow-auto">
-            <AuthEditor
-              value={draft}
-              onChange={(partial) => setDraft((d) => ({ ...d, ...partial }))}
-              allowInherit
-            />
+      <Panel className="flex max-h-[86vh] w-[40rem] max-w-[94vw] flex-col p-4 shadow-2xl">
+        <div onClick={(e) => e.stopPropagation()} className="flex min-h-0 flex-1 flex-col gap-3">
+          <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+            {kind === "collection" ? "Collection" : "Folder"} settings — {name}
+          </div>
+          <Segmented options={tabs} value={tab} onChange={setTab} />
+          <div className="min-h-0 flex-1 overflow-auto">
+            {tab === "auth" && (
+              <div className="space-y-2">
+                <p className="text-[11px] text-slate-400">
+                  Requests in {where} with auth set to <b>Inherit from parent</b> use this.
+                </p>
+                <AuthEditor value={draft.auth} onChange={(p) => set({ auth: { ...draft.auth, ...p } })} allowInherit />
+              </div>
+            )}
+            {tab === "variables" && (
+              <div className="space-y-2">
+                <p className="text-[11px] text-slate-400">
+                  Every request in {where} can use these as <code>{"{{name}}"}</code>. An environment value with the
+                  same name wins; scripts read and change them with <code>pm.collectionVariables</code>.
+                </p>
+                <KeyValueEditor
+                  items={draft.variables}
+                  onChange={(variables) => set({ variables })}
+                  keyPlaceholder="variable"
+                  valuePlaceholder="value"
+                  bulkEdit
+                />
+              </div>
+            )}
+            {tab === "scripts" && (
+              <div className="flex h-72 flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Segmented
+                    options={[
+                      { value: "pre", label: "Pre-request", badge: draft.preRequestScript.trim() ? "•" : undefined },
+                      { value: "post", label: "Post-response", badge: draft.postResponseScript.trim() ? "•" : undefined },
+                    ]}
+                    value={scriptTab}
+                    onChange={setScriptTab}
+                  />
+                  <span className="text-[11px] text-slate-400">
+                    Runs for every request in {where}, before the request's own script.
+                  </span>
+                </div>
+                <Panel className="min-h-0 flex-1 overflow-hidden">
+                  <CodeEditor
+                    value={scriptTab === "pre" ? draft.preRequestScript : draft.postResponseScript}
+                    onChange={(v) => set(scriptTab === "pre" ? { preRequestScript: v } : { postResponseScript: v })}
+                    lang="javascript"
+                    placeholder={
+                      scriptTab === "pre"
+                        ? "// e.g. refresh a token for every request\n// pm.collectionVariables.set('ts', Date.now());"
+                        : "// e.g. a check every response must pass\n// pm.test('No server errors', () => pm.response.to.not.be.serverError);"
+                    }
+                  />
+                </Panel>
+              </div>
+            )}
+            {tab === "docs" && (
+              <div className="flex h-72 flex-col gap-2">
+                <p className="text-[11px] text-slate-400">Notes for {where}, in Markdown.</p>
+                <textarea
+                  value={draft.description}
+                  onChange={(e) => set({ description: e.target.value })}
+                  placeholder={`What ${where} covers, how to authenticate, test data to use…`}
+                  className="no-drag min-h-0 w-full flex-1 resize-none rounded-lg border border-slate-200 bg-white p-2 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-100"
+                />
+              </div>
+            )}
           </div>
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="ghost" onClick={onClose}>
               Cancel
             </Button>
-            <Button
-              variant="primary"
-              onClick={() => {
-                onSave(draft);
-                onClose();
-              }}
-            >
+            <Button variant="primary" onClick={save} disabled={busy}>
               Save
             </Button>
           </div>
@@ -72,6 +187,12 @@ function AuthModal({
     </div>
   );
 }
+
+/** Which collection or folder row is being renamed (ids are unique across both). */
+const RenameContext = createContext<{ renamingId: string | null; setRenamingId: (id: string | null) => void }>({
+  renamingId: null,
+  setRenamingId: () => {},
+});
 
 function itemMatches(item: CollectionItem, q: string): boolean {
   if (item.kind === "request") {
@@ -133,6 +254,7 @@ export function CollectionsPanel() {
   };
 
   return (
+    <RenameContext.Provider value={{ renamingId, setRenamingId }}>
     <div>
       <div className="flex items-center justify-between px-3 py-1.5">
         <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -185,6 +307,7 @@ export function CollectionsPanel() {
 
       {importOpen && <ImportModal onClose={() => setImportOpen(false)} />}
     </div>
+    </RenameContext.Provider>
   );
 }
 
@@ -214,12 +337,39 @@ function CollectionRow({
   const addToCollection = useStore((s) => s.addToCollection);
   const runCollection = useStore((s) => s.runCollection);
   const upsertCollection = useStore((s) => s.upsertCollection);
+  const updateCollection = useStore((s) => s.updateCollection);
+  const duplicateCollection = useStore((s) => s.duplicateCollection);
+  const addFolder = useStore((s) => s.addFolder);
+  const { setRenamingId } = useContext(RenameContext);
   const rowRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState(collection.name);
   const committing = useRef(false);
-  const [authOpen, setAuthOpen] = useState(false);
-  const authSet = !!collection.auth && collection.auth.kind !== "none" && collection.auth.kind !== "inherit";
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const configured = hasSettings(collection);
+
+  const newFolder = async () => {
+    const id = await addFolder(collection.id, null, "New folder");
+    if (id) {
+      setOpen(true);
+      setRenamingId(id); // the new row opens in rename mode
+    }
+  };
+  const menu: MenuItem[] = [
+    { label: "Add current request", icon: <Plus size={13} />, onSelect: () => void add(), disabled: adding },
+    { label: "New folder", icon: <FolderPlus size={13} />, onSelect: () => void newFolder() },
+    { label: "Run collection", icon: <Play size={13} />, onSelect: () => void runCollection(collection.id) },
+    { label: "Settings…", icon: <Settings2 size={13} />, onSelect: () => setSettingsOpen(true) },
+    { label: "Rename", icon: <Pencil size={13} />, onSelect: () => onStartRenaming?.() },
+    { label: "Duplicate", icon: <Copy size={13} />, onSelect: () => void duplicateCollection(collection.id) },
+    {
+      label: "Delete collection",
+      icon: <Trash2 size={13} />,
+      danger: true,
+      confirmLabel: "Click again to delete",
+      onSelect: () => void removeCollection(collection.id),
+    },
+  ];
 
   // When this row enters rename mode (right after creation, or on double-click),
   // scroll it into view and focus+select the name field so the collection is
@@ -305,36 +455,23 @@ function CollectionRow({
               <Play size={13} />
             </IconButton>
             <IconButton
-              onClick={() => setAuthOpen(true)}
-              title={authSet ? `Collection auth: ${collection.auth!.kind}` : "Set collection auth"}
-              className={cx(authSet ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
+              onClick={() => setSettingsOpen(true)}
+              title={configured ? "Collection settings (auth, variables, scripts or docs set)" : "Collection settings"}
+              className={cx(configured ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
             >
-              <KeyRound size={13} className={authSet ? "text-indigo-400" : undefined} />
+              <Settings2 size={13} className={configured ? "text-indigo-400" : undefined} />
             </IconButton>
-            <IconButton
-              onClick={add}
-              disabled={adding}
-              title="Add current request"
-              className="opacity-0 group-hover:opacity-100"
-            >
-              <Plus size={13} />
-            </IconButton>
-            <IconButton
-              onClick={() => removeCollection(collection.id)}
-              title="Delete collection"
-              className="mr-1 opacity-0 group-hover:opacity-100"
-            >
-              <Trash2 size={13} />
-            </IconButton>
+            <MenuButton items={menu} title="Collection actions" className="mr-1 opacity-0 group-hover:opacity-100" />
           </>
         )}
       </div>
-      {authOpen && (
-        <AuthModal
-          title={`Auth — ${collection.name}`}
-          initial={collection.auth}
-          onSave={(auth) => upsertCollection({ ...collection, auth })}
-          onClose={() => setAuthOpen(false)}
+      {settingsOpen && (
+        <SettingsModal
+          kind="collection"
+          name={collection.name}
+          initial={collection}
+          onSave={(s) => updateCollection(collection.id, s)}
+          onClose={() => setSettingsOpen(false)}
         />
       )}
       {isOpen && (
@@ -378,29 +515,37 @@ function ItemRow({
   const renameItem = useStore((s) => s.renameCollectionItem);
   const duplicateItem = useStore((s) => s.duplicateCollectionItem);
   const deleteItem = useStore((s) => s.deleteCollectionItem);
-  const setItemAuth = useStore((s) => s.setCollectionItemAuth);
+  const updateItem = useStore((s) => s.updateCollectionItem);
+  const addFolder = useStore((s) => s.addFolder);
+  const saveToCollection = useStore((s) => s.saveToCollection);
+  const { renamingId, setRenamingId } = useContext(RenameContext);
   const pad = { paddingLeft: `${depth * 14 + 12}px` };
 
   const isFolder = item.kind === "folder";
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(item.name);
   const inputRef = useRef<HTMLInputElement>(null);
-  const [authOpen, setAuthOpen] = useState(false);
-  const [confirmDel, setConfirmDel] = useState(false);
-  const delTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const committing = useRef(false);
-  const authSet = !!item.auth && item.auth.kind !== "none" && item.auth.kind !== "inherit";
+  const configured = isFolder && hasSettings(item);
 
+  // A folder just created elsewhere asks to open in rename mode.
+  useEffect(() => {
+    if (renamingId === item.id) {
+      setRenaming(true);
+      setRenamingId(null);
+    }
+  }, [renamingId, item.id, setRenamingId]);
   useEffect(() => {
     if (!renaming) return;
     setDraft(item.name);
     const raf = requestAnimationFrame(() => {
+      inputRef.current?.scrollIntoView({ block: "nearest" });
       inputRef.current?.focus();
       inputRef.current?.select();
     });
     return () => cancelAnimationFrame(raf);
   }, [renaming, item.name]);
-  useEffect(() => () => void (delTimer.current && clearTimeout(delTimer.current)), []);
 
   const commitRename = async () => {
     if (committing.current) return; // Enter + blur can both fire
@@ -414,46 +559,54 @@ function ItemRow({
     }
   };
 
-  // Two-step delete: first click arms (turns red), second within 3s confirms.
-  const onDelete = () => {
-    if (!confirmDel) {
-      setConfirmDel(true);
-      delTimer.current = setTimeout(() => setConfirmDel(false), 3000);
-      return;
+  const newSubfolder = async () => {
+    const id = await addFolder(collectionId, item.id, "New folder");
+    if (id) {
+      setOpen(true);
+      setRenamingId(id);
     }
-    if (delTimer.current) clearTimeout(delTimer.current);
-    void deleteItem(collectionId, item.id);
   };
+  const addCurrentRequest = async () => {
+    const s = useStore.getState();
+    await saveToCollection(collectionId, item.id, s.requestName.trim() || `${s.request.method} request`);
+    setOpen(true);
+  };
+
+  const menu: MenuItem[] = [
+    ...(isFolder
+      ? [
+          { label: "Add current request here", icon: <Plus size={13} />, onSelect: () => void addCurrentRequest() },
+          { label: "New folder", icon: <FolderPlus size={13} />, onSelect: () => void newSubfolder() },
+          { label: "Settings…", icon: <Settings2 size={13} />, onSelect: () => setSettingsOpen(true) },
+        ]
+      : []),
+    { label: "Rename", icon: <Pencil size={13} />, onSelect: () => setRenaming(true) },
+    { label: "Duplicate", icon: <Copy size={13} />, onSelect: () => void duplicateItem(collectionId, item.id) },
+    {
+      label: isFolder ? "Delete folder" : "Delete request",
+      icon: <Trash2 size={13} />,
+      danger: true,
+      confirmLabel: isFolder ? "Click again — deletes everything inside" : "Click again to delete",
+      onSelect: () => void deleteItem(collectionId, item.id),
+    },
+  ];
 
   const RowActions = (
     <>
       {isFolder && (
         <IconButton
-          onClick={() => setAuthOpen(true)}
-          title={authSet ? `Folder auth: ${item.auth!.kind}` : "Set folder auth"}
-          className={cx(authSet ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
+          onClick={() => setSettingsOpen(true)}
+          title={configured ? "Folder settings (auth, scripts or docs set)" : "Folder settings"}
+          className={cx(configured ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
         >
-          <KeyRound size={12} className={authSet ? "text-indigo-400" : undefined} />
+          <Settings2 size={12} className={configured ? "text-indigo-400" : undefined} />
         </IconButton>
       )}
-      <IconButton onClick={() => setRenaming(true)} title="Rename" className="opacity-0 group-hover:opacity-100">
-        <Pencil size={12} />
-      </IconButton>
-      <IconButton
-        onClick={() => duplicateItem(collectionId, item.id)}
-        title="Duplicate"
-        className="opacity-0 group-hover:opacity-100"
-      >
-        <Copy size={12} />
-      </IconButton>
-      <IconButton
-        onClick={onDelete}
-        onMouseLeave={() => confirmDel && (clearTimeout(delTimer.current!), setConfirmDel(false))}
-        title={confirmDel ? "Click again to delete" : isFolder ? "Delete folder and its contents" : "Delete request"}
-        className={cx("mr-1", confirmDel ? "opacity-100" : "opacity-0 group-hover:opacity-100")}
-      >
-        <Trash2 size={12} className={confirmDel ? "text-rose-500" : undefined} />
-      </IconButton>
+      <MenuButton
+        items={menu}
+        title={isFolder ? "Folder actions" : "Request actions"}
+        className="mr-1 opacity-0 group-hover:opacity-100"
+      />
     </>
   );
 
@@ -501,12 +654,20 @@ function ItemRow({
           </button>
           {RowActions}
         </div>
-        {authOpen && (
-          <AuthModal
-            title={`Folder auth — ${item.name}`}
-            initial={item.auth}
-            onSave={(auth) => setItemAuth(collectionId, item.id, auth)}
-            onClose={() => setAuthOpen(false)}
+        {settingsOpen && (
+          <SettingsModal
+            kind="folder"
+            name={item.name}
+            initial={item}
+            onSave={(s) =>
+              updateItem(collectionId, item.id, {
+                auth: s.auth,
+                description: s.description,
+                preRequestScript: s.preRequestScript,
+                postResponseScript: s.postResponseScript,
+              })
+            }
+            onClose={() => setSettingsOpen(false)}
           />
         )}
         {isOpen &&

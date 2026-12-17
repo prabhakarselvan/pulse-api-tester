@@ -4,6 +4,7 @@ import { IconButton, cx } from "./ui";
 import { EnvControl } from "./EnvManager";
 import { CookieControl } from "./CookieManager";
 import { ShortcutsHelp } from "./ShortcutsHelp";
+import { ConsoleToggle } from "./ConsolePanel";
 import { titleBarLeftInset } from "../lib/platform";
 
 export function TitleBar() {
@@ -31,6 +32,7 @@ export function TitleBar() {
       <div className="no-drag ml-auto flex items-center gap-2">
         <EnvControl />
         <CookieControl />
+        <ConsoleToggle />
         <ShortcutsHelp />
         <IconButton
           onClick={toggleLayout}

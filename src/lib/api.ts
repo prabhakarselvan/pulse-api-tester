@@ -8,6 +8,7 @@ import type {
   HistoryEntry,
   HttpRequest,
   HttpResponse,
+  KeyValue,
   NetworkInfo,
   SavedEnvironment,
   SavedRequest,
@@ -72,6 +73,10 @@ export const getActiveEnv = () => invoke<string | null>("get_active_env");
 export const setActiveEnv = (id: string | null) =>
   invoke<void>("set_active_env", { id });
 
+// Global variables (independent of the active environment)
+export const getGlobals = () => invoke<KeyValue[]>("get_globals");
+export const setGlobals = (variables: KeyValue[]) => invoke<void>("set_globals", { variables });
+
 // Collections
 export const listCollections = () => invoke<Collection[]>("list_collections");
 export const saveCollection = (item: Collection) =>
@@ -133,12 +138,12 @@ export const wsConnect = (
   request: HttpRequest,
   variables: Record<string, string>,
   onEvent: Channel<StreamEvent>,
-) => invoke<string>("ws_connect", { request, variables, onEvent });
+) => invoke<string>("ws_connect", { request, variables: injectDynamicVars(request, variables), onEvent });
 export const wsSend = (id: string, text: string) => invoke<void>("ws_send", { id, text });
 export const wsClose = (id: string) => invoke<void>("ws_close", { id });
 export const sseConnect = (
   request: HttpRequest,
   variables: Record<string, string>,
   onEvent: Channel<StreamEvent>,
-) => invoke<string>("sse_connect", { request, variables, onEvent });
+) => invoke<string>("sse_connect", { request, variables: injectDynamicVars(request, variables), onEvent });
 export const sseClose = (id: string) => invoke<void>("sse_close", { id });

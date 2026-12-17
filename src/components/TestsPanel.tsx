@@ -1,4 +1,4 @@
-import { CheckCircle2, FlaskConical, Terminal, XCircle } from "lucide-react";
+import { CheckCircle2, CircleSlash, FlaskConical, Terminal, XCircle } from "lucide-react";
 import { useStore } from "../store";
 import { EmptyState, cx } from "./ui";
 
@@ -16,8 +16,9 @@ export function TestsPanel() {
     );
   }
 
-  const passed = tests.filter((t) => t.passed).length;
-  const failed = tests.length - passed;
+  const skipped = tests.filter((t) => t.skipped).length;
+  const passed = tests.filter((t) => t.passed && !t.skipped).length;
+  const failed = tests.filter((t) => !t.passed).length;
 
   return (
     <div className="h-full space-y-4 overflow-auto p-4">
@@ -26,6 +27,7 @@ export function TestsPanel() {
           <div className="flex items-center gap-3 text-xs">
             <span className="font-medium text-emerald-500">{passed} passed</span>
             {failed > 0 && <span className="font-medium text-rose-500">{failed} failed</span>}
+            {skipped > 0 && <span className="font-medium text-slate-400">{skipped} skipped</span>}
             <span className="text-slate-400">of {tests.length}</span>
           </div>
           <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-white/[0.08]">
@@ -34,7 +36,9 @@ export function TestsPanel() {
                 key={i}
                 className="flex gap-2 border-b border-slate-100 px-3 py-2 last:border-0 dark:border-white/[0.05]"
               >
-                {t.passed ? (
+                {t.skipped ? (
+                  <CircleSlash size={15} className="mt-0.5 shrink-0 text-slate-400" />
+                ) : t.passed ? (
                   <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-emerald-500" />
                 ) : (
                   <XCircle size={15} className="mt-0.5 shrink-0 text-rose-500" />
@@ -43,10 +47,15 @@ export function TestsPanel() {
                   <div
                     className={cx(
                       "text-xs",
-                      t.passed ? "text-slate-700 dark:text-slate-200" : "text-rose-500",
+                      t.skipped
+                        ? "text-slate-400"
+                        : t.passed
+                          ? "text-slate-700 dark:text-slate-200"
+                          : "text-rose-500",
                     )}
                   >
                     {t.name}
+                    {t.skipped && <span className="ml-1.5 text-[10px] uppercase tracking-wide">skipped</span>}
                   </div>
                   {!t.passed && t.error && (
                     <div className="mt-0.5 break-words font-mono text-[11px] text-slate-400">

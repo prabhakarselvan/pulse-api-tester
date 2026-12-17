@@ -64,6 +64,8 @@ export function defaultRequest(): HttpRequest {
     proxyUrl: "",
     clientCertPem: "",
     clientKeyPem: "",
+    description: "",
+    pathVariables: [],
   };
 }
 

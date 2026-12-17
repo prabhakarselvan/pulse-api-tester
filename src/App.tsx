@@ -7,6 +7,7 @@ import { ResponsePanel } from "./components/ResponsePanel";
 import { RealtimePanel } from "./components/RealtimePanel";
 import { RunnerModal } from "./components/RunnerModal";
 import { TabBar } from "./components/TabBar";
+import { ConsolePanel } from "./components/ConsolePanel";
 import { cx } from "./components/ui";
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -25,6 +26,7 @@ export default function App() {
   const layout = useStore((s) => s.layout);
   const init = useStore((s) => s.init);
   const requestMode = useStore((s) => s.requestMode);
+  const consoleOpen = useStore((s) => s.consoleOpen);
 
   const [sidebarW, setSidebarW] = useState(() => lsNum("pulse.sidebarW", 256));
   const [split, setSplit] = useState(() => lsNum("pulse.split", 44));
@@ -63,6 +65,12 @@ export default function App() {
           if (live) s.rtDisconnect();
           else s.rtConnect();
         }
+        return;
+      }
+      // ⌘⌥C toggles the console (match the physical key: ⌥ changes e.key).
+      if (e.altKey && e.code === "KeyC") {
+        e.preventDefault();
+        s.setConsoleOpen(!s.consoleOpen);
         return;
       }
       const k = e.key.toLowerCase();
@@ -169,6 +177,7 @@ export default function App() {
             {requestMode === "http" ? <ResponsePanel /> : <RealtimePanel />}
           </div>
           </div>
+          {consoleOpen && <ConsolePanel />}
         </div>
       </div>
       <RunnerModal />

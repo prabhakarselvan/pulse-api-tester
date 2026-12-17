@@ -1,9 +1,10 @@
-import { useState } from "react";
-import { FileCode2, Loader2, Plus, Trash2, X } from "lucide-react";
+import { useRef, useState } from "react";
+import { FileCode2, FolderOpen, Loader2, Plus, Trash2, X } from "lucide-react";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useStore } from "../store";
-import type { Body, BodyMode, MultipartField } from "../lib/types";
+import { RAW_MODES, type Body, type BodyMode, type MultipartField } from "../lib/types";
 import { emptyMultipart } from "../lib/samples";
-import { beautifyJson, beautifyXml } from "../lib/format";
+import { beautifyJson, beautifyXml, type BodyLang } from "../lib/format";
 import { fetchWsdl } from "../lib/api";
 import { sampleFilePath } from "../lib/platform";
 import {
@@ -27,25 +28,54 @@ import {
   type SegOption,
 } from "./ui";
 
-const MODE_OPTIONS: SegOption<BodyMode>[] = [
-  { value: "none", label: "None" },
-  { value: "json", label: "JSON" },
-  { value: "text", label: "Text" },
-  { value: "form", label: "Form" },
-  { value: "multipart", label: "Multipart" },
-  { value: "binary", label: "Binary" },
+// Postman's body tabs (plus SOAP). "raw" covers JSON / Text / XML / HTML /
+// JavaScript, picked with the type menu beside the tabs.
+type BodyTab = "none" | "multipart" | "form" | "raw" | "binary" | "graphql" | "soap";
+const TAB_OPTIONS: SegOption<BodyTab>[] = [
+  { value: "none", label: "none" },
+  { value: "multipart", label: "form-data" },
+  { value: "form", label: "x-www-form-urlencoded" },
+  { value: "raw", label: "raw" },
+  { value: "binary", label: "binary" },
   { value: "graphql", label: "GraphQL" },
   { value: "soap", label: "SOAP" },
 ];
+const RAW_TYPES: { value: BodyMode; label: string }[] = [
+  { value: "json", label: "JSON" },
+  { value: "text", label: "Text" },
+  { value: "xml", label: "XML" },
+  { value: "html", label: "HTML" },
+  { value: "javascript", label: "JavaScript" },
+];
+const RAW_PLACEHOLDER: Record<string, string> = {
+  json: '{\n  "key": "value"\n}',
+  text: "Raw body…",
+  xml: '<?xml version="1.0" encoding="UTF-8"?>\n<root>\n  <item>value</item>\n</root>',
+  html: "<!doctype html>\n<p>Hello</p>",
+  javascript: "// JavaScript body",
+};
+const isRaw = (m: BodyMode) => (RAW_MODES as readonly string[]).includes(m);
+const tabOf = (m: BodyMode): BodyTab => (isRaw(m) ? "raw" : (m as BodyTab));
+
+/** Ask for one file on disk; null if the user cancels. */
+async function pickFile(): Promise<string | null> {
+  const sel = await openFileDialog({ multiple: false, directory: false });
+  return typeof sel === "string" ? sel : null;
+}
 
 export function BodyEditor() {
   const body = useStore((s) => s.request.body);
   const method = useStore((s) => s.request.method);
   const patch = useStore((s) => s.patch);
   const [beautifyMsg, setBeautifyMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  // Remember the raw type so leaving "raw" and coming back keeps JSON/XML/…
+  const lastRaw = useRef<BodyMode>(isRaw(body.mode) ? body.mode : "json");
+  if (isRaw(body.mode)) lastRaw.current = body.mode;
 
   const setBody = (partial: Partial<Body>) =>
     patch({ body: { ...body, ...partial } });
+
+  const selectTab = (t: BodyTab) => selectMode(t === "raw" ? lastRaw.current : t);
 
   const selectMode = (m: BodyMode) => {
     if (m === "soap") {
@@ -76,6 +106,15 @@ export function BodyEditor() {
       const r = beautifyXml(body.soapEnvelope);
       if (r.ok) setBody({ soapEnvelope: r.text });
       setBeautifyMsg(r.ok ? { text: "Formatted", ok: true } : { text: "Invalid XML", ok: false });
+    } else if (body.mode === "xml" || body.mode === "html") {
+      // HTML formats only when it's well-formed markup (XHTML-style).
+      const r = beautifyXml(body.raw);
+      if (r.ok) setBody({ raw: r.text });
+      setBeautifyMsg(
+        r.ok
+          ? { text: "Formatted", ok: true }
+          : { text: body.mode === "xml" ? "Invalid XML" : "Can't format: not well-formed markup", ok: false },
+      );
     } else {
       const r = beautifyJson(body.raw);
       if (r.ok) setBody({ raw: r.text });
@@ -84,17 +123,29 @@ export function BodyEditor() {
     setTimeout(() => setBeautifyMsg(null), 1600);
   };
 
+  const canBeautify = ["json", "xml", "html", "graphql", "soap"].includes(body.mode);
+
   return (
     <div className="flex h-full flex-col gap-3">
-      <div className="flex items-center justify-between">
-        <Segmented
-          options={MODE_OPTIONS}
-          value={body.mode}
-          onChange={selectMode}
-        />
-        {(body.mode === "json" ||
-          body.mode === "graphql" ||
-          body.mode === "soap") && (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented options={TAB_OPTIONS} value={tabOf(body.mode)} onChange={selectTab} />
+          {isRaw(body.mode) && (
+            <Select
+              value={body.mode}
+              onChange={(e) => selectMode(e.target.value as BodyMode)}
+              aria-label="Raw body type"
+              className="py-1 text-xs"
+            >
+              {RAW_TYPES.map((t) => (
+                <option key={t.value} value={t.value}>
+                  {t.label}
+                </option>
+              ))}
+            </Select>
+          )}
+        </div>
+        {canBeautify && (
           <div className="flex items-center gap-2">
             {beautifyMsg && (
               <span
@@ -121,15 +172,13 @@ export function BodyEditor() {
           />
         )}
 
-        {(body.mode === "json" || body.mode === "text") && (
+        {isRaw(body.mode) && (
           <Panel className="h-full overflow-hidden">
             <CodeEditor
               value={body.raw}
               onChange={(v) => setBody({ raw: v })}
-              lang={body.mode === "json" ? "json" : "text"}
-              placeholder={
-                body.mode === "json" ? '{\n  "key": "value"\n}' : "Raw body…"
-              }
+              lang={body.mode as BodyLang}
+              placeholder={RAW_PLACEHOLDER[body.mode] ?? "Raw body…"}
             />
           </Panel>
         )}
@@ -140,6 +189,7 @@ export function BodyEditor() {
             onChange={(form) => setBody({ form })}
             keyPlaceholder="field"
             valuePlaceholder="value"
+            bulkEdit
           />
         )}
 
@@ -152,14 +202,28 @@ export function BodyEditor() {
 
         {body.mode === "binary" && (
           <div className="space-y-2">
-            <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Absolute file path
+            <label className="text-xs font-medium text-slate-500 dark:text-slate-400" htmlFor="binary-path">
+              File
             </label>
-            <TextInput
-              value={body.binaryPath}
-              placeholder={sampleFilePath("path/to/file.bin")}
-              onChange={(e) => setBody({ binaryPath: e.target.value })}
-            />
+            <div className="flex items-center gap-2">
+              <TextInput
+                id="binary-path"
+                value={body.binaryPath}
+                placeholder={sampleFilePath("path/to/file.bin")}
+                onChange={(e) => setBody({ binaryPath: e.target.value })}
+                className="font-mono text-xs"
+              />
+              <Button
+                variant="subtle"
+                className="shrink-0 text-xs"
+                onClick={async () => {
+                  const p = await pickFile();
+                  if (p) setBody({ binaryPath: p });
+                }}
+              >
+                <FolderOpen size={14} /> Choose file…
+              </Button>
+            </div>
             <p className="text-xs text-slate-400 dark:text-slate-500">
               The file is read and sent as the raw request body.
             </p>
@@ -452,10 +516,22 @@ function MultipartEditor({
             </Select>
             <input
               value={row.value}
-              placeholder={row.kind === "file" ? "/path/to/file" : "value"}
+              placeholder={row.kind === "file" ? "Choose a file →" : "value"}
               onChange={(e) => update(i, { value: e.target.value })}
               className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
             />
+            {row.kind === "file" && (
+              <IconButton
+                onClick={async () => {
+                  const p = await pickFile();
+                  if (p) update(i, { value: p });
+                }}
+                aria-label="Choose file"
+                title="Choose a file"
+              >
+                <FolderOpen size={13} />
+              </IconButton>
+            )}
             {!isBlank ? (
               <IconButton onClick={() => remove(i)} aria-label="Remove">
                 <Trash2 size={13} />

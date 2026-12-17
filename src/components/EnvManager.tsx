@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { Check, Layers, Plus, Trash2 } from "lucide-react";
+import { Check, Globe, Layers, Plus, Trash2 } from "lucide-react";
 import { useStore } from "../store";
 import * as api from "../lib/api";
-import type { SavedEnvironment } from "../lib/types";
+import type { KeyValue, SavedEnvironment } from "../lib/types";
 import {
   Button,
   EmptyState,
@@ -72,7 +72,7 @@ export function EnvControl() {
               }}
               className="w-full rounded-md px-3 py-1.5 text-left text-xs text-indigo-500 transition hover:bg-slate-100 dark:hover:bg-white/[0.06]"
             >
-              Manage environments…
+              Environments & globals…
             </button>
           </div>
         </>
@@ -106,13 +106,30 @@ function EnvManagerModal({ onClose }: { onClose: () => void }) {
   const envs = useStore((s) => s.envs);
   const removeEnv = useStore((s) => s.removeEnv);
   const refreshEnvs = useStore((s) => s.refreshEnvs);
+  const globals = useStore((s) => s.globals);
+  const setGlobals = useStore((s) => s.setGlobals);
   const [editing, setEditing] = useState<SavedEnvironment | null>(envs[0] ?? null);
+  // Non-null while the Globals entry is selected.
+  const [globalsDraft, setGlobalsDraft] = useState<KeyValue[] | null>(envs.length ? null : structuredClone(globals));
+  const [savedNote, setSavedNote] = useState(false);
+
+  const flashSaved = () => {
+    setSavedNote(true);
+    setTimeout(() => setSavedNote(false), 1400);
+  };
 
   const save = async () => {
     if (!editing) return;
     const saved = await api.saveEnv(editing);
     await refreshEnvs();
     setEditing(saved);
+    flashSaved();
+  };
+
+  const saveGlobals = async () => {
+    if (!globalsDraft) return;
+    await setGlobals(globalsDraft.filter((v) => v.key || v.value));
+    flashSaved();
   };
 
   const del = async () => {
@@ -137,18 +154,42 @@ function EnvManagerModal({ onClose }: { onClose: () => void }) {
               <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 Environments
               </span>
-              <IconButton onClick={() => setEditing(blankEnv())} title="New environment">
+              <IconButton
+                onClick={() => {
+                  setGlobalsDraft(null);
+                  setEditing(blankEnv());
+                }}
+                title="New environment"
+              >
                 <Plus size={15} />
               </IconButton>
             </div>
             <div className="min-h-0 flex-1 overflow-auto">
+              <button
+                onClick={() => {
+                  setEditing(null);
+                  setGlobalsDraft(structuredClone(globals));
+                }}
+                className={cx(
+                  "flex w-full items-center gap-1.5 border-b border-slate-100 px-3 py-2 text-left text-xs transition dark:border-white/[0.05]",
+                  globalsDraft
+                    ? "bg-indigo-500/10 text-indigo-500"
+                    : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.04]",
+                )}
+              >
+                <Globe size={12} className="shrink-0" /> Globals
+                <span className="ml-auto text-[10px] text-slate-400">{globals.filter((v) => v.key).length || ""}</span>
+              </button>
               {envs.map((e) => (
                 <button
                   key={e.id}
-                  onClick={() => setEditing(structuredClone(e))}
+                  onClick={() => {
+                    setGlobalsDraft(null);
+                    setEditing(structuredClone(e));
+                  }}
                   className={cx(
                     "block w-full truncate px-3 py-2 text-left text-xs transition",
-                    editing?.id === e.id
+                    !globalsDraft && editing?.id === e.id
                       ? "bg-indigo-500/10 text-indigo-500"
                       : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.04]",
                   )}
@@ -164,7 +205,33 @@ function EnvManagerModal({ onClose }: { onClose: () => void }) {
 
           {/* editor */}
           <main className="flex min-w-0 flex-1 flex-col p-4">
-            {editing ? (
+            {globalsDraft ? (
+              <div className="flex min-h-0 flex-1 flex-col gap-3">
+                <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">Globals</span>
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  Available to every request whatever environment is selected. A collection or environment value with the
+                  same name wins. Scripts use <code className="rounded bg-slate-100 px-1 dark:bg-white/[0.06]">pm.globals</code>.
+                </div>
+                <div className="min-h-0 flex-1 overflow-auto">
+                  <KeyValueEditor
+                    items={globalsDraft}
+                    onChange={setGlobalsDraft}
+                    keyPlaceholder="name"
+                    valuePlaceholder="value"
+                    bulkEdit
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  {savedNote && <span className="text-xs text-emerald-500">Saved</span>}
+                  <Button variant="ghost" onClick={onClose}>
+                    Close
+                  </Button>
+                  <Button variant="primary" onClick={saveGlobals}>
+                    Save
+                  </Button>
+                </div>
+              </div>
+            ) : editing ? (
               <div className="flex min-h-0 flex-1 flex-col gap-3">
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">
@@ -190,9 +257,11 @@ function EnvManagerModal({ onClose }: { onClose: () => void }) {
                     onChange={(variables) => setEditing({ ...editing, variables })}
                     keyPlaceholder="base_url"
                     valuePlaceholder="https://api.example.com"
+                    bulkEdit
                   />
                 </div>
-                <div className="flex justify-end gap-2">
+                <div className="flex items-center justify-end gap-2">
+                  {savedNote && <span className="text-xs text-emerald-500">Saved</span>}
                   <Button variant="ghost" onClick={onClose}>
                     Close
                   </Button>

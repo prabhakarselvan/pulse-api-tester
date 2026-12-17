@@ -11,11 +11,17 @@ export type BodyMode =
   | "none"
   | "json"
   | "text"
+  | "xml"
+  | "html"
+  | "javascript"
   | "form"
   | "multipart"
   | "binary"
   | "graphql"
   | "soap";
+
+/** Raw body modes edited as text in a code editor. */
+export const RAW_MODES = ["json", "text", "xml", "html", "javascript"] as const;
 
 export interface MultipartField {
   enabled: boolean;
@@ -95,6 +101,10 @@ export interface HttpRequest {
   /** Request kind, saved with the request so WebSocket/SSE requests reopen in
    *  the right mode. Absent or "" means HTTP. */
   mode?: "http" | "ws" | "sse" | "";
+  /** Markdown notes about this request. */
+  description?: string;
+  /** Values for `:name` path segments in the URL. */
+  pathVariables?: KeyValue[];
 }
 
 export interface Timings {
@@ -225,6 +235,11 @@ export interface CollectionItem {
   children: CollectionItem[];
   /** Folder-level auth descendants can inherit. */
   auth?: Auth;
+  /** Folder documentation (markdown). */
+  description?: string;
+  /** Folder scripts, run for every request inside the folder. */
+  preRequestScript?: string;
+  postResponseScript?: string;
 }
 
 export interface Collection {
@@ -235,4 +250,11 @@ export interface Collection {
   updatedAt: number;
   /** Collection-level auth descendants can inherit. */
   auth?: Auth;
+  /** Collection variables, resolved for every request in the collection. */
+  variables?: KeyValue[];
+  /** Collection documentation (markdown). */
+  description?: string;
+  /** Scripts run before / after every request in the collection. */
+  preRequestScript?: string;
+  postResponseScript?: string;
 }

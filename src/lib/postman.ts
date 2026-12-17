@@ -166,7 +166,7 @@ function mapBody(body: any): Body {
   switch (body.mode) {
     case "raw": {
       const lang = body.options?.raw?.language;
-      b.mode = lang === "json" ? "json" : "text";
+      b.mode = lang === "json" || lang === "xml" || lang === "html" || lang === "javascript" ? lang : "text";
       b.raw = String(body.raw ?? "");
       break;
     }
@@ -210,6 +210,13 @@ function mapBody(body: any): Body {
   return b;
 }
 
+/** Postman descriptions are a string or `{ content, type }`. */
+function description(d: any): string {
+  if (typeof d === "string") return d;
+  if (d && typeof d === "object" && typeof d.content === "string") return d.content;
+  return "";
+}
+
 function mapRequest(pReq: any): HttpRequest {
   const req = defaultRequest();
   // Postman's default is "inherit auth from parent" — a request only overrides
@@ -223,10 +230,24 @@ function mapRequest(pReq: any): HttpRequest {
   const { base, query } = mapUrl(pReq.url);
   req.url = base;
   req.queryParams = query;
+  // Path variables (`:id` segments) carry their values in url.variable.
+  if (pReq.url && typeof pReq.url === "object" && Array.isArray(pReq.url.variable)) {
+    req.pathVariables = pReq.url.variable
+      .filter((v: any) => v && v.key)
+      .map((v: any) => ({ enabled: v.disabled !== true, key: String(v.key), value: String(v.value ?? "") }));
+  }
   req.headers = mapHeaders(pReq.header);
   req.body = mapBody(pReq.body);
+  req.description = description(pReq.description);
   if (pReq.auth) req.auth = mapAuth(pReq.auth);
   return req;
+}
+
+function mapVariables(list: any): KeyValue[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((v: any) => v && v.key)
+    .map((v: any) => ({ enabled: v.disabled !== true, key: String(v.key), value: String(v.value ?? "") }));
 }
 
 /** Join a Postman event's script lines (prerequest / test). */
@@ -251,6 +272,9 @@ function mapItems(items: any[]): CollectionItem[] {
         name: String(it.name ?? "Folder"),
         kind: "folder",
         children: mapItems(it.item),
+        description: description(it.description),
+        preRequestScript: scriptFromEvents(it.event, "prerequest"),
+        postResponseScript: scriptFromEvents(it.event, "test"),
       };
       if (it.auth) folder.auth = mapAuth(it.auth);
       out.push(folder);
@@ -312,6 +336,11 @@ function mapCollection(obj: any): Collection {
     items,
     createdAt: 0,
     updatedAt: 0,
+    // Collection variables, scripts and docs, as in Postman.
+    variables: mapVariables(obj.variable),
+    description: description(obj.info?.description ?? obj.description),
+    preRequestScript: scriptFromEvents(obj.event, "prerequest"),
+    postResponseScript: scriptFromEvents(obj.event, "test"),
   };
   // Collection-level auth (so requests set to inherit resolve to it).
   if (obj.auth) col.auth = mapAuth(obj.auth);
@@ -336,20 +365,9 @@ export function parsePostman(jsonText: string): PostmanImport {
       for (const e of root.environments) if (isEnvironment(e)) environments.push(mapEnvironment(e));
     }
     if (isCollection(root)) {
-      const col = mapCollection(root);
-      // Collection-level variables become an environment so {{var}} resolves.
-      if (Array.isArray(root.variable) && root.variable.length) {
-        environments.push({
-          id: "",
-          name: `${col.name} (vars)`,
-          variables: root.variable
-            .filter((v: any) => v && v.key)
-            .map((v: any) => ({ enabled: v.disabled !== true, key: String(v.key), value: String(v.value ?? "") })),
-          createdAt: 0,
-          updatedAt: 0,
-        });
-      }
-      collections.push(col);
+      // Collection variables stay on the collection (pm.collectionVariables),
+      // resolving for its requests without picking an environment.
+      collections.push(mapCollection(root));
     } else if (isEnvironment(root)) {
       environments.push(mapEnvironment(root));
     }
