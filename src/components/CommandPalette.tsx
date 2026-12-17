@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Command, Folder, Layers, Play, Search, Zap } from "lucide-react";
 import { useStore } from "../store";
 import type { CollectionItem, HttpRequest } from "../lib/types";
+import { searchWorkspace, type ContentHit } from "../lib/workspaceSearch";
 import { methodColor } from "../lib/format";
 import { cx } from "./ui";
 import { ImportModal } from "./CollectionsPanel";
@@ -33,9 +34,11 @@ const MOD = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform |
 
 interface Entry {
   id: string;
-  group: "Actions" | "Requests" | "Environments" | "Run";
+  group: "Actions" | "Requests" | "Environments" | "Run" | "Found in";
   label: string;
   detail?: string;
+  /** Content matches: the text around the match, highlighted. */
+  snippet?: { field: string; before: string; match: string; after: string };
   method?: string;
   keys?: string;
   run: () => void;
@@ -161,9 +164,51 @@ export function CommandPalette() {
     if (words.length) ranked.sort((a, b) => a.s - b.s || a.i - b.i);
     // Without a query, keep it short: actions first, then a few requests.
     const list = ranked.map((x) => x.e);
-    return words.length ? list.slice(0, 60) : [...list.filter((e) => e.group === "Actions"), ...list.filter((e) => e.group !== "Actions").slice(0, 12)];
+    if (!words.length) return [...list.filter((e) => e.group === "Actions"), ...list.filter((e) => e.group !== "Actions").slice(0, 12)];
+    // Then text found inside requests and variables.
+    const st = useStore.getState();
+    const found: Entry[] = searchWorkspace(q, { collections: st.collections, envs: st.envs, globals: st.globals, saved: st.saved }, 30).map((h, k) => ({
+      id: `f:${k}:${h.itemId ?? h.savedId ?? h.envId ?? h.path}:${h.field}`,
+      group: "Found in",
+      label: h.name,
+      method: h.kind === "request" || h.kind === "saved" ? h.method : undefined,
+      snippet: { field: `${h.path} · ${h.field}`, ...h.snippet },
+      run: () => openHit(h),
+    }));
+    return [...list.slice(0, 40), ...found];
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entries, q]);
+
+  /** Open what a content match points at, on the tab that shows the field. */
+  const openHit = (h: ContentHit) => {
+    const st = useStore.getState();
+    const tab = ({ Params: "params", Headers: "headers", Body: "body", "Pre-request script": "scripts", "Post-response script": "scripts", Docs: "docs" } as const)[h.field as "Params"];
+    if (h.kind === "request") {
+      const c = st.collections.find((x) => x.id === h.collectionId);
+      const find = (items: CollectionItem[]): CollectionItem | undefined => {
+        for (const it of items) {
+          if (it.id === h.itemId) return it;
+          const sub = it.children?.length ? find(it.children) : undefined;
+          if (sub) return sub;
+        }
+        return undefined;
+      };
+      const item = c ? find(c.items) : undefined;
+      if (!c || !item?.request) return;
+      st.loadCollectionRequest({ collectionId: c.id, itemId: item.id, itemName: item.name, collectionName: c.name }, item.request);
+    } else if (h.kind === "saved") {
+      const s = st.saved.find((x) => x.id === h.savedId);
+      if (!s) return;
+      st.loadSaved(s);
+    } else if (h.kind === "collection") {
+      st.setSidebarTab("collections");
+      return;
+    } else {
+      setModal("envs");
+      return;
+    }
+    if (tab) st.setBuilderTab(tab);
+  };
 
   useEffect(() => setSel(0), [q]);
   useEffect(() => {
@@ -183,7 +228,7 @@ export function CommandPalette() {
     e.run();
   };
   const icon = (g: Entry["group"]) =>
-    g === "Actions" ? <Zap size={13} /> : g === "Environments" ? <Layers size={13} /> : g === "Run" ? <Play size={13} /> : <Folder size={13} />;
+    g === "Actions" ? <Zap size={13} /> : g === "Environments" || g === "Found in" ? <Layers size={13} /> : g === "Run" ? <Play size={13} /> : <Folder size={13} />;
 
   return createPortal(
     <>
@@ -215,7 +260,7 @@ export function CommandPalette() {
                 setOpen(false);
               }
             }}
-            placeholder="Search requests, environments and actions…"
+            placeholder="Search requests, environments and actions — or text inside them…"
             aria-label="Search commands"
             className="w-full bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />
@@ -248,6 +293,13 @@ export function CommandPalette() {
                   )}
                   <span className="min-w-0 shrink-0 truncate font-medium">{e.label}</span>
                   {e.detail && <span className="min-w-0 flex-1 truncate text-[11px] text-slate-400">{e.detail}</span>}
+                  {e.snippet && (
+                    <span className="min-w-0 flex-1 truncate text-[11px] text-slate-400" title={`${e.snippet.field}: ${e.snippet.before}${e.snippet.match}${e.snippet.after}`}>
+                      <span className="text-slate-500 dark:text-slate-300">{e.snippet.field}</span> · <span className="font-mono">{e.snippet.before}</span>
+                      <mark className="rounded bg-amber-300/50 px-0.5 font-mono text-inherit dark:bg-amber-400/30">{e.snippet.match}</mark>
+                      <span className="font-mono">{e.snippet.after}</span>
+                    </span>
+                  )}
                   {e.keys && <kbd className="ml-auto shrink-0 font-mono text-[10px] text-slate-400">{e.keys}</kbd>}
                 </button>
               </div>
