@@ -29,7 +29,8 @@ const TLS_TAP_CAP: usize = 16 * 1024;
 /// Max decrypted HTTP/2 frame bytes captured per direction for the frame view.
 const H2_TAP_CAP: usize = 32 * 1024;
 
-const MAX_REDIRECTS: usize = 10;
+/// Hard ceiling on redirects, whatever a request asks for.
+const MAX_REDIRECTS: usize = 50;
 /// Cap base64-encoded binary bodies so we don't ship enormous payloads to the UI.
 const BASE64_CAP: usize = 8 * 1024 * 1024;
 
@@ -82,6 +83,7 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
 
     let prepared = prepare_request(&req)?;
     let mut headers = prepared.headers;
+    apply_default_headers(&mut headers, &req);
     let mut body = prepared.body;
 
     let mut redirects: Vec<RedirectHop> = Vec::new();
@@ -95,9 +97,13 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
         // cross-origin redirect gets the right cookies), merged with any manual
         // Cookie header the user set. Then capture Set-Cookie from the response —
         // including on redirect hops, which is how login→session flows work.
-        let send_headers = apply_jar_cookies(&headers, &url, now_ms);
+        let send_headers = if req.disable_cookie_jar {
+            headers.clone()
+        } else {
+            apply_jar_cookies(&headers, &url, now_ms)
+        };
         let mut single = perform_single(&url, &method, &send_headers, body.clone(), &req).await?;
-        if crate::net::cookies::enabled() {
+        if crate::net::cookies::enabled() && !req.disable_cookie_jar {
             let set: Vec<String> = single
                 .headers
                 .iter()
@@ -142,7 +148,8 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
         }
 
         let is_redirect = matches!(single.status, 301 | 302 | 303 | 307 | 308);
-        if req.follow_redirects && is_redirect && hops < MAX_REDIRECTS {
+        let max_hops = (req.max_redirects as usize).min(MAX_REDIRECTS);
+        if req.follow_redirects && is_redirect && hops < max_hops {
             if let Some(loc) = single.location.clone() {
                 let next = url.join(&loc).unwrap_or_else(|_| url.clone());
                 redirects.push(RedirectHop {
@@ -160,7 +167,7 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
                         strip_body_headers(&mut headers);
                     }
                     301 | 302 => {
-                        if method == "POST" {
+                        if method == "POST" && !req.follow_original_method {
                             method = "GET".into();
                             body = Bytes::new();
                             strip_body_headers(&mut headers);
@@ -172,7 +179,15 @@ async fn execute_inner(req: HttpRequest) -> anyhow::Result<HttpResponse> {
                 // leaking Authorization / Cookie / API-key to an attacker host
                 // that a redirect points to).
                 if !same_origin(&url, &next) {
+                    // Opt-in (Postman's "Follow Authorization header"): keep
+                    // Authorization only; cookies and API keys still go.
+                    let keep: Vec<(String, String)> = if req.follow_auth_header {
+                        headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).cloned().collect()
+                    } else {
+                        Vec::new()
+                    };
                     strip_sensitive_headers(&mut headers, &req.auth);
+                    headers.extend(keep);
                 }
                 url = next;
                 hops += 1;
@@ -345,6 +360,7 @@ async fn perform_single(
             req.verify_tls,
             &req.client_cert_pem,
             &req.client_key_pem,
+            req.http_version == "http1",
         )
         .await
         .context("TLS handshake failed")?;
@@ -641,9 +657,10 @@ fn pool_key(scheme: &str, host: &str, port: u16, req: &HttpRequest) -> String {
         cheap_hash(&req.client_cert_pem)
     };
     format!(
-        "{scheme}://{host}:{port}|v={}|p={}|c={cert_tag}",
+        "{scheme}://{host}:{port}|v={}|p={}|c={cert_tag}|h={}",
         req.verify_tls,
-        req.proxy_url.trim()
+        req.proxy_url.trim(),
+        if req.http_version == "http1" { "1" } else { "auto" }
     )
 }
 
@@ -1037,6 +1054,38 @@ pub(crate) struct Prepared {
 
 /// Build the outgoing headers + body exactly as a send would (enabled headers,
 /// default Content-Type, SOAPAction, auth incl. SigV4). Shared with SSE.
+/// The User-Agent Pulse sends unless the request sets its own.
+pub fn default_user_agent() -> String {
+    format!("Pulse/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Headers added to every HTTP request that doesn't set them (as Postman does),
+/// unless switched off per request. Accept-Encoding lists exactly what
+/// `decode_one` can decompress.
+pub fn default_headers() -> [(&'static str, String); 4] {
+    [
+        ("User-Agent", default_user_agent()),
+        ("Accept", "*/*".to_string()),
+        ("Accept-Encoding", "gzip, deflate, br, zstd".to_string()),
+        ("Cache-Control", "no-cache".to_string()),
+    ]
+}
+
+fn auto_header_disabled(req: &HttpRequest, name: &str) -> bool {
+    req.disabled_auto_headers.iter().any(|d| d.trim().eq_ignore_ascii_case(name))
+}
+
+/// Add the default headers the request doesn't already have (HTTP sends only:
+/// SSE sets its own Accept, WebSocket handshakes stay minimal).
+pub(crate) fn apply_default_headers(headers: &mut Vec<(String, String)>, req: &HttpRequest) {
+    for (name, value) in default_headers() {
+        if auto_header_disabled(req, name) || headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        headers.push((name.to_string(), value));
+    }
+}
+
 pub(crate) fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
     let mut headers: Vec<(String, String)> = Vec::new();
     for h in &req.headers {
@@ -1047,7 +1096,9 @@ pub(crate) fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
 
     let (body, default_ct) = build_body(&req.body)?;
     if let Some(ct) = default_ct {
-        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        if !auto_header_disabled(req, "content-type")
+            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
             headers.push(("Content-Type".into(), ct));
         }
     }
@@ -1454,6 +1505,12 @@ fn urlencode_form(form: &[KeyValue]) -> String {
     ser.finish()
 }
 
+/// A multipart name/filename as browsers send it: `"`, CR and LF are
+/// percent-encoded so they can't break out of the Content-Disposition header.
+fn disposition_value(s: &str) -> String {
+    s.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A")
+}
+
 fn build_multipart(fields: &[MultipartField]) -> anyhow::Result<(Vec<u8>, String)> {
     let boundary = format!("----PulseBoundary{}", uuid::Uuid::new_v4().simple());
     let mut body = Vec::new();
@@ -1461,6 +1518,7 @@ fn build_multipart(fields: &[MultipartField]) -> anyhow::Result<(Vec<u8>, String
         if !f.enabled || f.key.is_empty() {
             continue;
         }
+        let explicit_ct = f.content_type.replace(['\r', '\n'], " ").trim().to_string();
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         if f.kind == "file" {
             let path = f.value.trim();
@@ -1469,11 +1527,12 @@ fn build_multipart(fields: &[MultipartField]) -> anyhow::Result<(Vec<u8>, String
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("file");
-            let ct = guess_mime(path);
+            let ct = if explicit_ct.is_empty() { guess_mime(path) } else { explicit_ct };
             body.extend_from_slice(
                 format!(
                     "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
-                    f.key, filename
+                    disposition_value(&f.key),
+                    disposition_value(filename)
                 )
                 .as_bytes(),
             );
@@ -1482,8 +1541,12 @@ fn build_multipart(fields: &[MultipartField]) -> anyhow::Result<(Vec<u8>, String
             body.extend_from_slice(b"\r\n");
         } else {
             body.extend_from_slice(
-                format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", f.key).as_bytes(),
+                format!("Content-Disposition: form-data; name=\"{}\"\r\n", disposition_value(&f.key)).as_bytes(),
             );
+            if !explicit_ct.is_empty() {
+                body.extend_from_slice(format!("Content-Type: {explicit_ct}\r\n").as_bytes());
+            }
+            body.extend_from_slice(b"\r\n");
             body.extend_from_slice(f.value.as_bytes());
             body.extend_from_slice(b"\r\n");
         }
@@ -1714,6 +1777,149 @@ fn guess_mime(path: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A loopback HTTP/1.1 server with canned redirects; `/echo`-style paths
+    /// answer `METHOD|authorization|user-agent|cookie`.
+    async fn redirect_server(other_origin: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let other = other_origin.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let hdr = |name: &str| {
+                        head.lines()
+                            .skip(1)
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default()
+                    };
+                    let len: usize = hdr("content-length").parse().unwrap_or(0);
+                    while buf.len() < head_end + 4 + len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let mut first = head.lines().next().unwrap_or("").split(' ');
+                    let method = first.next().unwrap_or("").to_string();
+                    let path = first.next().unwrap_or("").to_string();
+                    let redirect = |status: &str, to: String| {
+                        format!("HTTP/1.1 {status}\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    };
+                    let resp = match path.as_str() {
+                        "/r301" => redirect("301 Moved Permanently", "/echo".into()),
+                        "/loop" => redirect("302 Found", "/loop".into()),
+                        "/cross" => redirect("302 Found", format!("{other}/echo")),
+                        _ => {
+                            let body = format!("{method}|{}|{}|{}", hdr("authorization"), hdr("user-agent"), hdr("cookie"));
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirect_settings_are_honoured() {
+        let b = redirect_server(String::new()).await; // the "other" origin
+        let a = redirect_server(b.clone()).await;
+        let req = |json: String| -> HttpRequest { serde_json::from_str(&json).unwrap() };
+
+        // 301 after POST becomes GET by default…
+        let r = execute(req(format!(r#"{{"method":"POST","url":"{a}/r301","body":{{"mode":"text","raw":"x"}}}}"#)))
+            .await
+            .unwrap();
+        assert!(r.body.starts_with("GET|"), "{}", r.body);
+        assert!(r.body.contains(&default_user_agent()), "default User-Agent sent: {}", r.body);
+        // …unless the request keeps its original method.
+        let r = execute(req(format!(
+            r#"{{"method":"POST","url":"{a}/r301","followOriginalMethod":true,"body":{{"mode":"text","raw":"x"}}}}"#
+        )))
+        .await
+        .unwrap();
+        assert!(r.body.starts_with("POST|"), "{}", r.body);
+
+        // The redirect cap is per request.
+        let r = execute(req(format!(r#"{{"url":"{a}/loop","maxRedirects":3}}"#))).await.unwrap();
+        assert_eq!((r.status, r.network.redirects.len()), (302, 3));
+
+        // Cross-origin redirects drop Authorization unless asked to keep it.
+        let auth = r#""auth":{"kind":"bearer","token":"tok"}"#;
+        let r = execute(req(format!(r#"{{"url":"{a}/cross",{auth}}}"#))).await.unwrap();
+        assert!(r.body.starts_with("GET||"), "stripped: {}", r.body);
+        let r = execute(req(format!(r#"{{"url":"{a}/cross","followAuthHeader":true,{auth}}}"#))).await.unwrap();
+        assert!(r.body.starts_with("GET|Bearer tok|"), "kept: {}", r.body);
+    }
+
+    #[test]
+    fn multipart_parts_carry_content_types_and_escape_names() {
+        let fields: Vec<MultipartField> = serde_json::from_str(
+            r#"[{"key":"meta","kind":"text","value":"{\"a\":1}","contentType":"application/json"},
+                {"key":"evil\"\r\nX-Injected: 1","kind":"text","value":"v"},
+                {"key":"plain","kind":"text","value":"p"}]"#,
+        )
+        .unwrap();
+        let (body, ct) = build_multipart(&fields).unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert!(ct.starts_with("multipart/form-data; boundary="));
+        assert!(text.contains("name=\"meta\"\r\nContent-Type: application/json\r\n\r\n{\"a\":1}\r\n"), "{text}");
+        assert!(text.contains("name=\"evil%22%0D%0AX-Injected: 1\""), "{text}");
+        assert!(!text.contains("\r\nX-Injected: 1\r\n"), "no header injection: {text}");
+        assert!(text.contains("name=\"plain\"\r\n\r\np\r\n"), "{text}");
+    }
+
+    #[test]
+    fn default_headers_fill_gaps_respect_overrides_and_switches() {
+        let req: HttpRequest = serde_json::from_str(
+            r#"{"url":"https://x.test","headers":[{"key":"accept","value":"application/json"}],
+                "body":{"mode":"json","raw":"{}"},"disabledAutoHeaders":["cache-control"]}"#,
+        )
+        .unwrap();
+        let mut headers = prepare_request(&req).unwrap().headers;
+        apply_default_headers(&mut headers, &req);
+        let get = |n: &str| -> Vec<String> {
+            headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone()).collect()
+        };
+        assert_eq!(get("accept"), vec!["application/json"], "the user's Accept wins, no duplicate");
+        assert_eq!(get("user-agent"), vec![default_user_agent()]);
+        assert_eq!(get("accept-encoding"), vec!["gzip, deflate, br, zstd"]);
+        assert!(get("cache-control").is_empty(), "switched off for this request");
+        assert_eq!(get("content-type"), vec!["application/json"]);
+
+        // Switching off the body's automatic Content-Type.
+        let req2: HttpRequest = serde_json::from_str(
+            r#"{"url":"https://x.test","body":{"mode":"json","raw":"{}"},"disabledAutoHeaders":["Content-Type"]}"#,
+        )
+        .unwrap();
+        let h2 = prepare_request(&req2).unwrap().headers;
+        assert!(!h2.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")));
+    }
+
     #[test]
     fn url_gets_https_scheme_when_missing() {
         let mut req = HttpRequest {
@@ -1735,6 +1941,12 @@ mod tests {
             mode: String::new(),
             description: String::new(),
             path_variables: vec![],
+            disabled_auto_headers: Vec::new(),
+            max_redirects: 10,
+            follow_original_method: false,
+            follow_auth_header: false,
+            disable_cookie_jar: false,
+            http_version: String::new(),
         };
         let url = build_url(&req).unwrap();
         assert_eq!(url.scheme(), "https");
@@ -1771,6 +1983,12 @@ mod tests {
             mode: String::new(),
             description: String::new(),
             path_variables: vec![],
+            disabled_auto_headers: Vec::new(),
+            max_redirects: 10,
+            follow_original_method: false,
+            follow_auth_header: false,
+            disable_cookie_jar: false,
+            http_version: String::new(),
         };
         let url = build_url(&req).unwrap();
         let q = url.query().unwrap();
@@ -1846,6 +2064,12 @@ mod tests {
             mode: String::new(),
             description: String::new(),
             path_variables: vec![],
+            disabled_auto_headers: Vec::new(),
+            max_redirects: 10,
+            follow_original_method: false,
+            follow_auth_header: false,
+            disable_cookie_jar: false,
+            http_version: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
@@ -1889,6 +2113,12 @@ mod tests {
             mode: String::new(),
             description: String::new(),
             path_variables: vec![],
+            disabled_auto_headers: Vec::new(),
+            max_redirects: 10,
+            follow_original_method: false,
+            follow_auth_header: false,
+            disable_cookie_jar: false,
+            http_version: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared

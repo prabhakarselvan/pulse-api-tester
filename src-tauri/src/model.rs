@@ -70,6 +70,11 @@ pub struct MultipartField {
     /// Text value, or an absolute file path when `kind == "file"`.
     #[serde(default)]
     pub value: String,
+    /// Explicit Content-Type for this part (empty: none for text, guessed for files).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// Request body. `mode` selects which of the sibling fields is meaningful.
@@ -266,6 +271,29 @@ pub struct HttpRequest {
     /// Values for `:name` path segments in the URL (Postman path variables).
     #[serde(default)]
     pub path_variables: Vec<KeyValue>,
+    /// Auto-generated headers the user switched off for this request
+    /// (lower- or mixed-case names, e.g. "User-Agent", "Content-Type").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_auto_headers: Vec<String>,
+    /// Most redirects to follow (Postman's default, 10).
+    #[serde(default = "default_max_redirects")]
+    pub max_redirects: u32,
+    /// Keep the method and body on 301/302 instead of switching to GET.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_original_method: bool,
+    /// Keep the Authorization header when a redirect goes to another origin.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_auth_header: bool,
+    /// Neither send nor store cookie-jar cookies for this request.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_cookie_jar: bool,
+    /// "" / "auto" (HTTP/2 when the server offers it) or "http1" (HTTP/1.1 only).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub http_version: String,
+}
+
+fn default_max_redirects() -> u32 {
+    10
 }
 
 fn default_method() -> String {
@@ -464,6 +492,10 @@ pub struct CollectionItem {
     pub pre_request_script: String,
     #[serde(default)]
     pub post_response_script: String,
+    /// Saved example responses for a request (opaque to the backend; the
+    /// frontend owns the shape).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<serde_json::Value>,
 }
 
 /// A named collection: a tree of folders and saved requests (Postman-style).

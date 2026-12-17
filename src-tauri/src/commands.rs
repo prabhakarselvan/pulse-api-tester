@@ -183,6 +183,12 @@ pub async fn oauth2_token(
         mode: String::new(),
         description: String::new(),
         path_variables: vec![],
+        disabled_auto_headers: Vec::new(),
+        max_redirects: 10,
+        follow_original_method: false,
+        follow_auth_header: false,
+        disable_cookie_jar: false,
+        http_version: String::new(),
     };
 
     let resp = net::execute(token_req).await?;
@@ -313,6 +319,15 @@ pub fn remove_cookies_for_url(url: String, name: Option<String>) -> Result<usize
     Ok(doomed.len())
 }
 
+/// Headers Pulse adds to HTTP requests that don't set them (shown in the UI).
+#[tauri::command]
+pub fn default_request_headers() -> Vec<KeyValue> {
+    net::client::default_headers()
+        .into_iter()
+        .map(|(k, v)| KeyValue { enabled: true, key: k.to_string(), value: v, ..Default::default() })
+        .collect()
+}
+
 /// Whether the jar auto-captures and auto-sends cookies.
 #[tauri::command]
 pub fn cookies_enabled() -> bool {
@@ -430,6 +445,36 @@ pub fn get_active_env(state: State<'_, Db>) -> Result<Option<String>, String> {
 pub fn set_active_env(state: State<'_, Db>, id: Option<String>) -> Result<(), String> {
     let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
     store::set_setting(&conn, "active_env_id", id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// UI preferences live under their own `ui:` namespace so the frontend can't
+/// overwrite internal settings (globals, the active environment, …).
+fn ui_pref_key(key: &str) -> Result<String, String> {
+    let ok = !key.is_empty()
+        && key.len() <= 64
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(format!("ui:{key}"))
+    } else {
+        Err(format!("invalid preference key {key:?}"))
+    }
+}
+
+#[tauri::command]
+pub fn get_ui_pref(state: State<'_, Db>, key: String) -> Result<Option<String>, String> {
+    let k = ui_pref_key(&key)?;
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::get_setting(&conn, &k).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_ui_pref(state: State<'_, Db>, key: String, value: Option<String>) -> Result<(), String> {
+    let k = ui_pref_key(&key)?;
+    if value.as_ref().is_some_and(|v| v.len() > 512 * 1024) {
+        return Err("That preference is too large (over 512 KB).".into());
+    }
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::set_setting(&conn, &k, value.as_deref()).map_err(|e| e.to_string())
 }
 
 /// Global variables (independent of the active environment).
@@ -555,6 +600,12 @@ pub async fn geo_lookup(ip: String) -> Result<String, String> {
         mode: String::new(),
         description: String::new(),
         path_variables: vec![],
+        disabled_auto_headers: Vec::new(),
+        max_redirects: 10,
+        follow_original_method: false,
+        follow_auth_header: false,
+        disable_cookie_jar: false,
+        http_version: String::new(),
     };
     let res = net::execute(req).await?;
     Ok(res.body)
@@ -585,6 +636,12 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
         mode: String::new(),
         description: String::new(),
         path_variables: vec![],
+        disabled_auto_headers: Vec::new(),
+        max_redirects: 10,
+        follow_original_method: false,
+        follow_auth_header: false,
+        disable_cookie_jar: false,
+        http_version: String::new(),
     };
     let res = net::execute(req).await?;
     if res.status >= 400 {
@@ -750,6 +807,15 @@ pub(crate) fn substitute_request(req: &HttpRequest, vars: &HashMap<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_pref_keys_are_namespaced_and_validated() {
+        assert_eq!(ui_pref_key("headerPresets").unwrap(), "ui:headerPresets");
+        assert_eq!(ui_pref_key("a.b-c_d").unwrap(), "ui:a.b-c_d");
+        for bad in ["", "globals'--", "a b", "x/y", &"k".repeat(65)] {
+            assert!(ui_pref_key(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
     use crate::model::{Auth, Body};
 
     #[test]
@@ -781,6 +847,12 @@ mod tests {
             mode: String::new(),
             description: String::new(),
             path_variables: vec![],
+            disabled_auto_headers: Vec::new(),
+            max_redirects: 10,
+            follow_original_method: false,
+            follow_auth_header: false,
+            disable_cookie_jar: false,
+            http_version: String::new(),
         };
 
         let out = substitute_request(&req, &vars);
@@ -880,6 +952,12 @@ mod tests {
             mode: String::new(),
             description: String::new(),
             path_variables: vec![],
+            disabled_auto_headers: Vec::new(),
+            max_redirects: 10,
+            follow_original_method: false,
+            follow_auth_header: false,
+            disable_cookie_jar: false,
+            http_version: String::new(),
         };
         let out = substitute_request(&req, &vars);
         assert_eq!(out.auth.aws_access_key, "AKIDEXAMPLE");

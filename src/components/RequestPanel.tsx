@@ -11,6 +11,9 @@ import { DYNAMIC_VARS, undefinedVars } from "../lib/vars";
 import { VarAutocomplete } from "./VarAutocomplete";
 import { BodyEditor } from "./BodyEditor";
 import { ScriptsTab } from "./ScriptsTab";
+import { AutoHeaders } from "./AutoHeaders";
+import { HeaderPresets } from "./HeaderPresets";
+import { DocsEditor } from "./Docs";
 import {
   Button,
   KeyValueEditor,
@@ -43,6 +46,7 @@ export function RequestPanel() {
   const rtStatus = useStore((s) => s.rt.status);
   // Only treat the (single, global) realtime connection as this tab's when it owns it.
   const rtOwned = useStore((s) => s.rt.ownerTabId === s.activeTabId);
+  const activeTabId = useStore((s) => s.activeTabId);
   const isHttp = requestMode === "http";
   const rtLive = rtOwned && (rtStatus === "open" || rtStatus === "connecting");
 
@@ -114,6 +118,7 @@ export function RequestPanel() {
       badge:
         request.proxyUrl.trim() || request.clientCertPem.trim() ? "•" : undefined,
     },
+    { value: "docs", label: "Docs", badge: request.description?.trim() ? "•" : undefined },
   ];
 
   return (
@@ -156,21 +161,11 @@ export function RequestPanel() {
           {/* HTTP and SSE choose a method (many event streams are POST);
               a WebSocket handshake is always GET, so it shows a label. */}
           {requestMode !== "ws" && (
-            <select
+            <MethodPicker
               value={request.method}
-              onChange={(e) => patch({ method: e.target.value })}
+              onChange={(method) => patch({ method })}
               title={requestMode === "sse" ? "Method for the event-stream request" : undefined}
-              className={cx(
-                "no-drag cursor-pointer border-r border-slate-200 bg-transparent px-3 text-sm font-bold outline-none dark:border-white/10",
-                methodColor(request.method),
-              )}
-            >
-              {METHODS.map((m) => (
-                <option key={m} value={m} className="text-slate-900">
-                  {m}
-                </option>
-              ))}
-            </select>
+            />
           )}
           {requestMode === "ws" && (
             <span className="flex items-center border-r border-slate-200 px-3 text-xs font-bold uppercase text-indigo-500 dark:border-white/10">
@@ -267,20 +262,32 @@ export function RequestPanel() {
           </div>
         )}
         {builderTab === "headers" && (
-          <KeyValueEditor
-            items={request.headers}
-            onChange={(headers) => patch({ headers })}
-            keyPlaceholder="Header-Name"
-            valuePlaceholder="value"
-            bulkEdit
-            descriptions
-            varSuggestions={varSuggestions}
-          />
+          <div>
+            <AutoHeaders />
+            <KeyValueEditor
+              items={request.headers}
+              onChange={(headers) => patch({ headers })}
+              keyPlaceholder="Header-Name"
+              valuePlaceholder="value"
+              bulkEdit
+              descriptions
+              varSuggestions={varSuggestions}
+              toolbar={<HeaderPresets />}
+            />
+          </div>
         )}
         {builderTab === "auth" && <RequestAuthEditor />}
         {builderTab === "body" && <BodyEditor />}
         {builderTab === "scripts" && <ScriptsTab />}
         {builderTab === "network" && <NetworkOptions />}
+        {builderTab === "docs" && (
+          <DocsEditor
+            key={activeTabId}
+            value={request.description ?? ""}
+            onChange={(description) => patch({ description })}
+            placeholder={"What this request does, required headers, example values…\n\n## Notes\n- Returns 404 when the user doesn't exist"}
+          />
+        )}
       </div>
     </div>
   );
@@ -289,8 +296,16 @@ export function RequestPanel() {
 function RequestOptions() {
   const request = useStore((s) => s.request);
   const patch = useStore((s) => s.patch);
+  const [more, setMore] = useState(false);
+  const changed =
+    (request.maxRedirects ?? 10) !== 10 ||
+    !!request.followOriginalMethod ||
+    !!request.followAuthHeader ||
+    !!request.disableCookieJar ||
+    request.httpVersion === "http1";
   return (
-    <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+    <div className="space-y-2">
+    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
       <label className="no-drag flex cursor-pointer items-center gap-1.5">
         <input
           type="checkbox"
@@ -339,6 +354,79 @@ function RequestOptions() {
         />
         s
       </label>
+      <button
+        type="button"
+        onClick={() => setMore((m) => !m)}
+        aria-expanded={more}
+        className={cx(
+          "no-drag rounded px-1.5 py-0.5 transition hover:text-indigo-500",
+          changed && "font-medium text-indigo-500",
+        )}
+        title="Redirect, cookie and HTTP version settings"
+      >
+        {more ? "Fewer settings" : changed ? "More settings •" : "More settings"}
+      </button>
+    </div>
+    {more && (
+      <div className="grid gap-2 rounded-lg border border-slate-200 p-3 text-xs text-slate-600 sm:grid-cols-2 dark:border-white/[0.07] dark:text-slate-300">
+        <label className="no-drag flex items-center gap-2" title="Stop after this many redirects (0–50).">
+          Max redirects
+          <input
+            type="number"
+            min={0}
+            max={50}
+            value={request.maxRedirects ?? 10}
+            disabled={!request.followRedirects}
+            onChange={(e) => patch({ maxRedirects: Math.max(0, Math.min(50, Math.round(Number(e.target.value) || 0))) })}
+            className="w-14 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-right text-slate-700 outline-none focus:border-indigo-400 disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-200"
+          />
+        </label>
+        <label className="no-drag flex items-center gap-2">
+          HTTP version
+          <select
+            value={request.httpVersion === "http1" ? "http1" : "auto"}
+            onChange={(e) => patch({ httpVersion: e.target.value === "http1" ? "http1" : "" })}
+            className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-slate-700 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-[#141922] dark:text-slate-200"
+          >
+            <option value="auto">Auto (HTTP/2 when offered)</option>
+            <option value="http1">HTTP/1.1 only</option>
+          </select>
+        </label>
+        <label className="no-drag flex cursor-pointer items-center gap-2" title="On 301/302, keep the method and body instead of switching to GET (303 always switches).">
+          <input
+            type="checkbox"
+            checked={!!request.followOriginalMethod}
+            disabled={!request.followRedirects}
+            onChange={(e) => patch({ followOriginalMethod: e.target.checked })}
+            className="h-3.5 w-3.5 cursor-pointer accent-indigo-500"
+          />
+          Keep the original method on redirect
+        </label>
+        <label
+          className="no-drag flex cursor-pointer items-center gap-2"
+          title="Normally the Authorization header is dropped when a redirect leads to another host, so credentials can't leak. Only turn this on for hosts you trust."
+        >
+          <input
+            type="checkbox"
+            checked={!!request.followAuthHeader}
+            disabled={!request.followRedirects}
+            onChange={(e) => patch({ followAuthHeader: e.target.checked })}
+            className="h-3.5 w-3.5 cursor-pointer accent-indigo-500"
+          />
+          Keep Authorization on cross-host redirects
+          {request.followAuthHeader && <span className="text-amber-500">(sends your credentials to the new host)</span>}
+        </label>
+        <label className="no-drag flex cursor-pointer items-center gap-2" title="Don't send cookies from the cookie jar, and don't save the ones this response sets.">
+          <input
+            type="checkbox"
+            checked={!!request.disableCookieJar}
+            onChange={(e) => patch({ disableCookieJar: e.target.checked })}
+            className="h-3.5 w-3.5 cursor-pointer accent-indigo-500"
+          />
+          Don't use the cookie jar for this request
+        </label>
+      </div>
+    )}
     </div>
   );
 }
@@ -1207,5 +1295,68 @@ function CopyAsControl() {
         </>
       )}
     </div>
+  );
+}
+
+/** HTTP method: the standard ones, plus any custom token (PURGE, PROPFIND,
+ *  LINK…) typed via "Custom…". A custom method in use stays in the list. */
+function MethodPicker({ value, onChange, title }: { value: string; onChange: (m: string) => void; title?: string }) {
+  const [custom, setCustom] = useState(false);
+  const [draft, setDraft] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const options = METHODS.includes(value) || !value ? METHODS : [...METHODS, value];
+  const commit = () => {
+    const m = draft.trim().toUpperCase();
+    setCustom(false);
+    if (m) onChange(m);
+  };
+  useEffect(() => {
+    if (custom) inputRef.current?.focus();
+  }, [custom]);
+
+  if (custom) {
+    return (
+      <input
+        ref={inputRef}
+        value={draft}
+        // RFC 9110 method token characters only.
+        onChange={(e) => setDraft(e.target.value.replace(/[^A-Za-z0-9!#$%&'*+.^_`|~-]/g, "").toUpperCase())}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") commit();
+          if (e.key === "Escape") setCustom(false);
+        }}
+        placeholder="METHOD"
+        aria-label="Custom HTTP method"
+        spellCheck={false}
+        className="no-drag w-28 border-r border-slate-200 bg-transparent px-3 font-mono text-sm font-bold text-slate-700 outline-none placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 dark:border-white/10 dark:text-slate-200"
+      />
+    );
+  }
+  return (
+    <select
+      value={value}
+      onChange={(e) => {
+        if (e.target.value === "__custom") {
+          setDraft(METHODS.includes(value) ? "" : value);
+          setCustom(true);
+        } else onChange(e.target.value);
+      }}
+      title={title}
+      aria-label="HTTP method"
+      className={cx(
+        "no-drag cursor-pointer border-r border-slate-200 bg-transparent px-3 text-sm font-bold outline-none dark:border-white/10",
+        methodColor(value),
+      )}
+    >
+      {options.map((m) => (
+        <option key={m} value={m} className="text-slate-900">
+          {m}
+        </option>
+      ))}
+      <option value="__custom" className="text-slate-500">
+        Custom…
+      </option>
+    </select>
   );
 }

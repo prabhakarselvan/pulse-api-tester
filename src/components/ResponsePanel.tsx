@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, Copy, Download, Radio, Search } from "lucide-react";
+import { createPortal } from "react-dom";
+import { AlertTriangle, Check, Copy, Download, Filter, Radio, Search } from "lucide-react";
 import { openSearchPanel } from "@codemirror/search";
 import type { EditorView } from "@codemirror/view";
 import { save } from "@tauri-apps/plugin-dialog";
-import { setVisualization, writeFile } from "../lib/api";
+import { setPdfPreview, setVisualization, writeFile } from "../lib/api";
 import { renderVisualizerHtml, visualizationUrl } from "../lib/visualizer";
+import { queryJsonPath } from "../lib/jsonpath";
 import { useStore, type ResponseTab, type BodyView } from "../store";
 import type { HttpResponse, KeyValue } from "../lib/types";
 import { parseSoapFault, type SoapFault } from "../lib/soap";
@@ -18,6 +20,7 @@ import {
 } from "../lib/format";
 import { CodeEditor } from "./CodeEditor";
 import { SetVariableFromSelection, type TextSelection } from "./SetVariable";
+import { SaveExampleButton } from "./Examples";
 import { NetworkPanel } from "./NetworkPanel";
 import { FlowPanel } from "./FlowPanel";
 import { WirePanel } from "./WirePanel";
@@ -27,6 +30,7 @@ import { SecurityPanel } from "./SecurityPanel";
 import { ProfilePanel } from "./ProfilePanel";
 import { TestsPanel } from "./TestsPanel";
 import {
+  cx,
   EmptyState,
   IconButton,
   Panel,
@@ -168,13 +172,14 @@ function StatusBar({ res }: { res: HttpResponse }) {
         {res.status} {res.statusText}
       </span>
       <Metric label="time" value={formatMs(res.timings.totalMs)} />
-      <Metric label="size" value={formatBytes(res.bodySizeBytes)} />
+      <SizeMetric res={res} />
       {res.contentType && (
         <span className="truncate text-xs text-slate-400 dark:text-slate-500">
           {res.contentType.split(";")[0]}
         </span>
       )}
       <div className="ml-auto flex items-center gap-1">
+        <SaveExampleButton res={res} />
         <IconButton onClick={saveToFile} aria-label="Save response to file" title="Save response to file">
           {saved ? <Check size={14} className="text-emerald-500" /> : <Download size={14} />}
         </IconButton>
@@ -183,6 +188,72 @@ function StatusBar({ res }: { res: HttpResponse }) {
         </IconButton>
       </div>
     </div>
+  );
+}
+
+const utf8Len = (s: string) => new TextEncoder().encode(s).length;
+
+/** Size in the status bar; hover or focus for the headers/body breakdown. */
+function SizeMetric({ res }: { res: HttpResponse }) {
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const show = (el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    setPos({ left: Math.min(r.left, window.innerWidth - 270), top: r.bottom + 6 });
+  };
+  const respHeaders = res.rawResponseHead ? utf8Len(res.rawResponseHead) + 2 : 0;
+  const encoding = res.headers.find((h) => h.key.toLowerCase() === "content-encoding")?.value;
+  const wireBody = res.network?.responseSizeBytes ?? res.bodySizeBytes;
+  // Request sizes from the raw request as sent: head, then the body (binary
+  // bodies appear as "<N bytes of binary data>").
+  const raw = res.rawRequest ?? "";
+  const headEnd = raw.indexOf("\r\n\r\n");
+  const reqHeaders = headEnd >= 0 ? utf8Len(raw.slice(0, headEnd)) + 4 : utf8Len(raw);
+  const bodyPart = headEnd >= 0 ? raw.slice(headEnd + 4) : "";
+  const binary = /^<(\d+) bytes of binary data>$/.exec(bodyPart);
+  const reqBody = binary ? Number(binary[1]) : utf8Len(bodyPart);
+  const reqTotal = raw ? reqHeaders + reqBody : 0;
+  const row = (label: string, value: string, sub?: boolean) => (
+    <div className={cx("flex justify-between gap-6", sub ? "pl-3 text-slate-500 dark:text-slate-400" : "font-medium text-slate-700 dark:text-slate-200")}>
+      <span>{label}</span>
+      <span className="font-mono tabular-nums">{value}</span>
+    </div>
+  );
+  return (
+    <>
+      <button
+        type="button"
+        onMouseEnter={(e) => show(e.currentTarget)}
+        onMouseLeave={() => setPos(null)}
+        onFocus={(e) => show(e.currentTarget)}
+        onBlur={() => setPos(null)}
+        className="no-drag cursor-default rounded text-xs text-slate-500 underline decoration-dotted underline-offset-2 dark:text-slate-400"
+        aria-label={`Response size ${formatBytes(res.bodySizeBytes)}. Details on hover.`}
+      >
+        <span className="text-slate-400 dark:text-slate-500">size </span>
+        <span className="font-medium text-slate-700 dark:text-slate-200">{formatBytes(res.bodySizeBytes)}</span>
+      </button>
+      {pos &&
+        createPortal(
+          <div
+            role="tooltip"
+            style={{ position: "fixed", left: pos.left, top: pos.top }}
+            className="z-50 w-64 space-y-1 rounded-lg border border-slate-200 bg-white p-3 text-xs shadow-xl dark:border-white/10 dark:bg-[#141922]"
+          >
+            {row("Response", formatBytes(respHeaders + wireBody))}
+            {row("Headers", formatBytes(respHeaders), true)}
+            {row("Body", formatBytes(res.bodySizeBytes), true)}
+            {encoding && wireBody !== res.bodySizeBytes && row(`Body on the wire (${encoding})`, formatBytes(wireBody), true)}
+            {reqTotal > 0 && (
+              <div className="mt-1.5 space-y-1 border-t border-slate-100 pt-1.5 dark:border-white/[0.06]">
+                {row("Request", formatBytes(reqTotal))}
+                {row("Headers", formatBytes(reqHeaders), true)}
+                {row("Body", formatBytes(reqBody), true)}
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -230,8 +301,11 @@ function ResponseBody({ res }: { res: HttpResponse }) {
   );
   // If "tree" was selected on a prior JSON response but this one isn't JSON (or
   // the body is too large to parse eagerly), fall back to raw.
-  const effectiveView: BodyView =
-    bodyView === "tree" && (lang !== "json" || tooLarge)
+  // Binary bodies (images, PDF, audio…) have no text to show: open Preview.
+  const binary = !res.body && !!res.bodyBase64;
+  const effectiveView: BodyView = binary
+    ? "preview"
+    : bodyView === "tree" && (lang !== "json" || tooLarge)
       ? tooLarge
         ? "raw"
         : "pretty"
@@ -243,6 +317,29 @@ function ResponseBody({ res }: { res: HttpResponse }) {
     () => (effectiveView === "pretty" ? maybePretty(res.body, lang) : res.body),
     [effectiveView, res.body, lang],
   );
+
+  // JSONPath filter (JSON responses, Pretty and Tree views).
+  const canFilter = lang === "json" && !tooLarge && (effectiveView === "pretty" || effectiveView === "tree");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filter, setFilter] = useState("");
+  const parsedJson = useMemo(() => {
+    if (lang !== "json" || tooLarge) return undefined;
+    try {
+      return { v: JSON.parse(res.body) as unknown };
+    } catch {
+      return undefined;
+    }
+  }, [lang, tooLarge, res.body]);
+  const filtered = useMemo(() => {
+    if (!canFilter || !filterOpen || !filter.trim() || !parsedJson) return null;
+    try {
+      const hits = queryJsonPath(parsedJson.v, filter);
+      return { text: JSON.stringify(hits, null, 2), count: hits.length };
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e) };
+    }
+  }, [canFilter, filterOpen, filter, parsedJson]);
+  const shownText = filtered && "text" in filtered ? filtered.text : undefined;
 
   return (
     <div
@@ -257,17 +354,52 @@ function ResponseBody({ res }: { res: HttpResponse }) {
       {fault && <SoapFaultBanner fault={fault} />}
       <div className="flex items-center justify-between gap-2">
         <Segmented options={views} value={effectiveView} onChange={setBodyView} />
-        {(effectiveView === "pretty" || effectiveView === "raw") && !empty && (
-          <IconButton onClick={openFind} aria-label="Find in body" title="Find in response (⌘F)">
-            <Search size={14} />
-          </IconButton>
-        )}
+        <div className="flex items-center gap-1">
+          {canFilter && !empty && (
+            <IconButton
+              onClick={() => setFilterOpen((o) => !o)}
+              aria-label="Filter with JSONPath"
+              aria-pressed={filterOpen}
+              title="Filter the response with JSONPath"
+              className={filterOpen ? "bg-indigo-500/10 text-indigo-500" : undefined}
+            >
+              <Filter size={14} />
+            </IconButton>
+          )}
+          {(effectiveView === "pretty" || effectiveView === "raw") && !empty && (
+            <IconButton onClick={openFind} aria-label="Find in body" title="Find in response (⌘F)">
+              <Search size={14} />
+            </IconButton>
+          )}
+        </div>
       </div>
+      {canFilter && filterOpen && !empty && (
+        <div className="flex items-center gap-2">
+          <input
+            autoFocus
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setFilterOpen(false)}
+            placeholder="Filter with JSONPath, e.g. $.data[*].id or $..items[?(@.price < 10)]"
+            aria-label="JSONPath filter"
+            spellCheck={false}
+            className="no-drag min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-800 outline-none placeholder:font-sans placeholder:text-slate-400 focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-100"
+          />
+          <span
+            className={cx(
+              "shrink-0 text-[11px]",
+              filtered && "error" in filtered ? "text-amber-600 dark:text-amber-400" : "text-slate-400",
+            )}
+          >
+            {!filtered ? "" : "error" in filtered ? filtered.error : `${filtered.count} match${filtered.count === 1 ? "" : "es"}`}
+          </span>
+        </div>
+      )}
       <div className="min-h-0 flex-1">
         {empty ? (
           <EmptyState title="Empty body" subtitle="The response had no body." />
         ) : effectiveView === "tree" ? (
-          <JsonTree text={res.body} />
+          <JsonTree text={shownText ?? res.body} />
         ) : effectiveView === "preview" ? (
           <Preview res={res} isImage={isImage} lang={lang} />
         ) : (
@@ -276,7 +408,7 @@ function ResponseBody({ res }: { res: HttpResponse }) {
               readOnly
               searchable
               onView={(v) => (viewRef.current = v)}
-              value={prettyBody}
+              value={effectiveView === "pretty" && shownText !== undefined ? shownText : prettyBody}
               lang={effectiveView === "pretty" ? lang : "text"}
               onSelection={setSel}
             />
@@ -407,6 +539,18 @@ function Preview({
       </div>
     );
   }
+  const ct = (res.contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (ct === "application/pdf" || ct.startsWith("audio/") || ct.startsWith("video/")) {
+    return <MediaPreview res={res} kind={ct === "application/pdf" ? "pdf" : ct.startsWith("audio/") ? "audio" : "video"} />;
+  }
+  if (!res.body && res.bodyBase64) {
+    return (
+      <EmptyState
+        title="Binary response"
+        subtitle={`${formatBytes(res.bodySizeBytes)} of ${ct || "binary data"} — use Save response to file (top right) to open it.`}
+      />
+    );
+  }
   if (lang === "html") {
     return (
       <iframe
@@ -421,6 +565,59 @@ function Preview({
     <Panel className="h-full overflow-hidden">
       <CodeEditor readOnly value={maybePretty(res.body, lang)} lang={lang} />
     </Panel>
+  );
+}
+
+/** PDF (served by the app as application/pdf) and audio/video (blob URLs). */
+function MediaPreview({ res, kind }: { res: HttpResponse; kind: "pdf" | "audio" | "video" }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setSrc(null);
+    setError(null);
+    if (!res.bodyBase64) {
+      setError(`This ${kind === "pdf" ? "PDF" : kind} is too large to preview here — save it to a file to open it.`);
+      return;
+    }
+    let revoke: string | null = null;
+    let cancelled = false;
+    if (kind === "pdf") {
+      setPdfPreview(res.bodyBase64).then(
+        (id) => !cancelled && setSrc(visualizationUrl(id)),
+        (e) => !cancelled && setError(String(e)),
+      );
+    } else {
+      const bin = atob(res.bodyBase64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      revoke = URL.createObjectURL(new Blob([bytes], { type: res.contentType ?? "application/octet-stream" }));
+      setSrc(revoke);
+    }
+    return () => {
+      cancelled = true;
+      if (revoke) URL.revokeObjectURL(revoke);
+    };
+  }, [res.bodyBase64, res.contentType, kind]);
+
+  if (error) return <EmptyState title="Can't preview this response" subtitle={error} />;
+  if (!src) return <LoadingState />;
+  if (kind === "pdf") {
+    return (
+      <iframe
+        title="PDF preview"
+        src={src}
+        className="h-full w-full rounded-xl border border-slate-200 bg-white dark:border-white/[0.08]"
+      />
+    );
+  }
+  return (
+    <div className="flex h-full items-center justify-center rounded-xl border border-slate-200 p-4 dark:border-white/[0.08]">
+      {kind === "audio" ? (
+        <audio controls src={src} className="w-full max-w-xl" aria-label="Audio response" />
+      ) : (
+        <video controls src={src} className="max-h-full max-w-full rounded-lg" aria-label="Video response" />
+      )}
+    </div>
   );
 }
 

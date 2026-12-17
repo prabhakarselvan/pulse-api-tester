@@ -540,6 +540,7 @@ function QuickRow({
           onKeyDown={(e) => {
             if (e.key === "Enter") void commit();
             if (e.key === "Escape") {
+              e.preventDefault(); // cancel the edit, keep the panel open
               setDraft(row.value);
               setEditing(false);
             }

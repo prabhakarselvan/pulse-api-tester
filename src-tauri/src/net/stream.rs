@@ -128,12 +128,15 @@ pub async fn connect_stream(url: &Url, is_tls: bool, req: &HttpRequest) -> anyho
     // then stalls during the handshake cannot hang the realtime command forever) ---
     let (stream, tls_info, tls_ms) = if is_tls {
         let tls_start = Instant::now();
+        // This connection speaks HTTP/1.1 (the WebSocket Upgrade / SSE request
+        // is written by hand), so never let ALPN pick h2.
         let handshake = tls::handshake(
             tcp,
             &host,
             req.verify_tls,
             &req.client_cert_pem,
             &req.client_key_pem,
+            true,
         );
         let (tls_stream, tls_info, _is_h2) = tokio::time::timeout(timeout, handshake)
             .await

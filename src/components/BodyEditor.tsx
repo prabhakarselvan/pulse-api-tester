@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { FileCode2, FolderOpen, Loader2, Plus, Trash2, X } from "lucide-react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useStore } from "../store";
@@ -16,6 +16,10 @@ import {
 } from "../lib/soap";
 import { CodeEditor } from "./CodeEditor";
 import { useVarIndex } from "./useVarIndex";
+import { VarAutocomplete } from "./VarAutocomplete";
+import { DYNAMIC_VARS } from "../lib/vars";
+
+const DYNAMIC_VAR_NAMES = [...DYNAMIC_VARS];
 import {
   Button,
   EmptyState,
@@ -66,6 +70,8 @@ async function pickFile(): Promise<string | null> {
 
 export function BodyEditor() {
   const varIndex = useVarIndex();
+  // {{ suggestions for form fields: defined variables, then dynamic ones.
+  const varSuggestions = useMemo(() => [...varIndex.names, ...DYNAMIC_VAR_NAMES], [varIndex]);
   const body = useStore((s) => s.request.body);
   const method = useStore((s) => s.request.method);
   const patch = useStore((s) => s.patch);
@@ -193,6 +199,8 @@ export function BodyEditor() {
             keyPlaceholder="field"
             valuePlaceholder="value"
             bulkEdit
+            descriptions
+            varSuggestions={varSuggestions}
           />
         )}
 
@@ -200,6 +208,7 @@ export function BodyEditor() {
           <MultipartEditor
             items={body.multipart}
             onChange={(multipart) => setBody({ multipart })}
+            varSuggestions={varSuggestions}
           />
         )}
 
@@ -472,11 +481,17 @@ function WsdlImport({
 function MultipartEditor({
   items,
   onChange,
+  varSuggestions,
 }: {
   items: MultipartField[];
   onChange: (items: MultipartField[]) => void;
+  varSuggestions: string[];
 }) {
   const rows = [...items, emptyMultipart()];
+  const [showCt, setShowCt] = useState(false);
+  const [showDesc, setShowDesc] = useState(false);
+  const ctVisible = showCt || items.some((r) => r.contentType);
+  const descVisible = showDesc || items.some((r) => r.description);
 
   const update = (index: number, partial: Partial<MultipartField>) => {
     // Promote the trailing blank row on edit; update existing rows in place
@@ -488,69 +503,118 @@ function MultipartEditor({
     }
   };
   const remove = (index: number) => onChange(items.filter((_, i) => i !== index));
+  const cell =
+    "no-drag min-w-0 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600";
 
   return (
-    <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-white/[0.07]">
-      {rows.map((row, i) => {
-        const isBlank = i === items.length;
-        return (
-          <div
-            key={i}
-            className="flex items-center gap-2 border-b border-slate-100 px-2 py-1 last:border-0 dark:border-white/[0.05]"
-          >
-            <input
-              type="checkbox"
-              checked={row.enabled}
-              disabled={isBlank}
-              onChange={(e) => update(i, { enabled: e.target.checked })}
-              className="no-drag h-3.5 w-3.5 shrink-0 cursor-pointer accent-indigo-500 disabled:opacity-30"
-            />
-            <input
-              value={row.key}
-              placeholder="field"
-              onChange={(e) => update(i, { key: e.target.value })}
-              className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
-            />
-            <Select
-              value={row.kind}
-              onChange={(e) =>
-                update(i, { kind: e.target.value as "text" | "file" })
-              }
-              className="py-1 text-xs"
+    <div className="space-y-1">
+      {(!ctVisible || !descVisible) && (
+        <div className="flex justify-end gap-3 text-[11px]">
+          {!ctVisible && (
+            <button onClick={() => setShowCt(true)} className="no-drag text-slate-400 transition hover:text-indigo-500 hover:underline">
+              Set content types
+            </button>
+          )}
+          {!descVisible && (
+            <button onClick={() => setShowDesc(true)} className="no-drag text-slate-400 transition hover:text-indigo-500 hover:underline">
+              Add descriptions
+            </button>
+          )}
+        </div>
+      )}
+      <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-white/[0.07]">
+        {rows.map((row, i) => {
+          const isBlank = i === items.length;
+          return (
+            <div
+              key={i}
+              className="flex items-center gap-2 border-b border-slate-100 px-2 py-1 last:border-0 dark:border-white/[0.05]"
             >
-              <option value="text">Text</option>
-              <option value="file">File</option>
-            </Select>
-            <input
-              value={row.value}
-              placeholder={row.kind === "file" ? "Choose a file →" : "value"}
-              onChange={(e) => update(i, { value: e.target.value })}
-              className="no-drag min-w-0 flex-1 bg-transparent px-1 py-1 font-mono text-xs text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100 dark:placeholder:text-slate-600"
-            />
-            {row.kind === "file" && (
-              <IconButton
-                onClick={async () => {
-                  const p = await pickFile();
-                  if (p) update(i, { value: p });
-                }}
-                aria-label="Choose file"
-                title="Choose a file"
+              <input
+                type="checkbox"
+                checked={row.enabled}
+                disabled={isBlank}
+                onChange={(e) => update(i, { enabled: e.target.checked })}
+                className="no-drag h-3.5 w-3.5 shrink-0 cursor-pointer accent-indigo-500 disabled:opacity-30"
+              />
+              <input
+                value={row.key}
+                placeholder="field"
+                aria-label="field"
+                onChange={(e) => update(i, { key: e.target.value })}
+                className={cx(cell, "flex-1")}
+              />
+              <Select
+                value={row.kind}
+                onChange={(e) => update(i, { kind: e.target.value as "text" | "file" })}
+                className="py-1 text-xs"
               >
-                <FolderOpen size={13} />
-              </IconButton>
-            )}
-            {!isBlank ? (
-              <IconButton onClick={() => remove(i)} aria-label="Remove">
-                <Trash2 size={13} />
-              </IconButton>
-            ) : (
-              <span className="inline-flex h-7 w-7 items-center justify-center text-slate-300 dark:text-slate-700">
-                <Plus size={13} />
-              </span>
-            )}
-          </div>
-        );
-      })}
+                <option value="text">Text</option>
+                <option value="file">File</option>
+              </Select>
+              {row.kind === "text" ? (
+                <VarAutocomplete
+                  value={row.value}
+                  onValueChange={(value) => update(i, { value })}
+                  suggestions={varSuggestions}
+                  placeholder="value"
+                  ariaLabel="value"
+                  spellCheck={false}
+                  className={cx(cell, "w-full")}
+                />
+              ) : (
+                <input
+                  value={row.value}
+                  placeholder="Choose a file →"
+                  aria-label="file path"
+                  onChange={(e) => update(i, { value: e.target.value })}
+                  className={cx(cell, "flex-1")}
+                />
+              )}
+              {row.kind === "file" && (
+                <IconButton
+                  onClick={async () => {
+                    const p = await pickFile();
+                    if (p) update(i, { value: p });
+                  }}
+                  aria-label="Choose file"
+                  title="Choose a file"
+                >
+                  <FolderOpen size={13} />
+                </IconButton>
+              )}
+              {ctVisible && (
+                <input
+                  value={row.contentType ?? ""}
+                  placeholder={row.kind === "file" ? "auto" : "none"}
+                  aria-label="Content-Type"
+                  title="Content-Type of this part (blank: guessed for files, none for text)"
+                  onChange={(e) => update(i, { contentType: e.target.value })}
+                  className={cx(cell, "w-[20%] shrink-0")}
+                />
+              )}
+              {descVisible && (
+                <input
+                  value={row.description ?? ""}
+                  placeholder="Description"
+                  aria-label="Description"
+                  onChange={(e) => update(i, { description: e.target.value })}
+                  className="no-drag w-[22%] min-w-0 shrink-0 bg-transparent px-1 py-1 text-xs text-slate-500 outline-none placeholder:text-slate-400 dark:text-slate-400 dark:placeholder:text-slate-600"
+                />
+              )}
+              {!isBlank ? (
+                <IconButton onClick={() => remove(i)} aria-label="Remove">
+                  <Trash2 size={13} />
+                </IconButton>
+              ) : (
+                <span className="inline-flex h-7 w-7 items-center justify-center text-slate-300 dark:text-slate-700">
+                  <Plus size={13} />
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

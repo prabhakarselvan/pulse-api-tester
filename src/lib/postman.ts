@@ -11,6 +11,7 @@ import type {
   HttpRequest,
   KeyValue,
   SavedEnvironment,
+  SavedExample,
 } from "./types";
 import { defaultAuth, defaultBody, defaultRequest } from "./samples";
 
@@ -148,18 +149,24 @@ function mapUrl(url: any): { base: string; query: KeyValue[] } {
   if (url && typeof url === "object" && Array.isArray(url.query) && url.query.length) {
     query = url.query
       .filter((q: any) => q && q.key)
-      .map((q: any) => ({ enabled: q.disabled !== true, key: String(q.key), value: String(q.value ?? "") }));
+      .map((q: any) => withDesc({ enabled: q.disabled !== true, key: String(q.key), value: String(q.value ?? "") }, q));
   } else if (qIndex >= 0) {
     query = parseQueryString(raw.slice(qIndex + 1));
   }
   return { base, query };
 }
 
+/** Keep a Postman row's description (string or { content }). */
+function withDesc(kv: KeyValue, src: any): KeyValue {
+  const d = description(src?.description);
+  return d ? { ...kv, description: d } : kv;
+}
+
 function mapHeaders(header: any): KeyValue[] {
   if (!Array.isArray(header)) return [];
   return header
     .filter((h) => h && h.key)
-    .map((h) => ({ enabled: h.disabled !== true, key: String(h.key), value: String(h.value ?? "") }));
+    .map((h) => withDesc({ enabled: h.disabled !== true, key: String(h.key), value: String(h.value ?? "") }, h));
 }
 
 function mapBody(body: any): Body {
@@ -176,7 +183,7 @@ function mapBody(body: any): Body {
       b.mode = "form";
       b.form = (body.urlencoded ?? [])
         .filter((d: any) => d && d.key)
-        .map((d: any) => ({ enabled: d.disabled !== true, key: String(d.key), value: String(d.value ?? "") }));
+        .map((d: any) => withDesc({ enabled: d.disabled !== true, key: String(d.key), value: String(d.value ?? "") }, d));
       break;
     case "formdata":
       b.mode = "multipart";
@@ -190,6 +197,8 @@ function mapBody(body: any): Body {
           // — the backend would read that file and send it. Blank it so the user
           // must explicitly re-attach a file via the picker.
           value: d.type === "file" ? "" : String(d.value ?? ""),
+          ...(typeof d.contentType === "string" && d.contentType.trim() ? { contentType: d.contentType.trim() } : {}),
+          ...(description(d.description) ? { description: description(d.description) } : {}),
         }));
       break;
     case "graphql":
@@ -262,6 +271,55 @@ function scriptFromEvents(events: any, listen: string): string {
   return "";
 }
 
+/** Postman's per-request settings (protocolProfileBehavior) → Pulse's. */
+function applyProtocolBehavior(req: HttpRequest, p: any) {
+  if (!p || typeof p !== "object") return;
+  if (typeof p.followRedirects === "boolean") req.followRedirects = p.followRedirects;
+  if (Number.isFinite(p.maxRedirects)) req.maxRedirects = Math.max(0, Math.min(50, Math.round(p.maxRedirects)));
+  if (p.followOriginalHttpMethod === true) req.followOriginalMethod = true;
+  if (p.followAuthorizationHeader === true) req.followAuthHeader = true;
+  if (typeof p.strictSSL === "boolean") req.verifyTls = p.strictSSL;
+  if (p.disableCookies === true) req.disableCookieJar = true;
+  if (p.protocolVersion === "http1") req.httpVersion = "http1";
+  if (p.disabledSystemHeaders && typeof p.disabledSystemHeaders === "object") {
+    const off = Object.entries(p.disabledSystemHeaders)
+      .filter(([, v]) => v === true)
+      .map(([k]) => k.split("-").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join("-"));
+    if (off.length) req.disabledAutoHeaders = off;
+  }
+}
+
+const PREVIEW_TYPES: Record<string, string> = {
+  json: "application/json",
+  xml: "application/xml",
+  html: "text/html",
+  text: "text/plain",
+  javascript: "application/javascript",
+};
+
+/** Postman saved responses ("examples") → Pulse examples. */
+function mapExamples(responses: any, request: HttpRequest): SavedExample[] {
+  if (!Array.isArray(responses)) return [];
+  return responses
+    .filter((r) => r && typeof r === "object")
+    .map((r) => {
+      const headers = Array.isArray(r.header) ? mapHeaders(r.header) : [];
+      const ct = headers.find((h) => h.key.toLowerCase() === "content-type")?.value;
+      const original = r.originalRequest ? mapRequest(r.originalRequest) : request;
+      return {
+        id: uid(),
+        name: String(r.name || `${r.code ?? ""} ${r.status ?? ""}`.trim() || "Example"),
+        request: original,
+        status: Number.isFinite(r.code) ? r.code : 0,
+        statusText: String(r.status ?? ""),
+        headers,
+        body: typeof r.body === "string" ? r.body : r.body == null ? "" : JSON.stringify(r.body),
+        contentType: ct ?? PREVIEW_TYPES[String(r._postman_previewlanguage ?? "")] ?? null,
+        savedAt: Date.now(),
+      };
+    });
+}
+
 function mapItems(items: any[]): CollectionItem[] {
   if (!Array.isArray(items)) return [];
   const out: CollectionItem[] = [];
@@ -284,12 +342,15 @@ function mapItems(items: any[]): CollectionItem[] {
       const request = mapRequest(it.request);
       request.preRequestScript = scriptFromEvents(it.event, "prerequest");
       request.postResponseScript = scriptFromEvents(it.event, "test");
+      applyProtocolBehavior(request, it.protocolProfileBehavior);
+      const examples = mapExamples(it.response, request);
       out.push({
         id: uid(),
         name: String(it.name ?? "Request"),
         kind: "request",
         request,
         children: [],
+        ...(examples.length ? { examples } : {}),
       });
     }
   }

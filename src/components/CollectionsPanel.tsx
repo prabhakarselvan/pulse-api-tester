@@ -21,6 +21,8 @@ import { defaultAuth } from "../lib/samples";
 import { AuthEditor } from "./RequestPanel";
 import { CodeEditor } from "./CodeEditor";
 import { insertSnippet, SnippetMenu } from "./Snippets";
+import { DocsEditor } from "./Docs";
+import { ExampleList } from "./Examples";
 import { useVarIndex } from "./useVarIndex";
 import type { EditorView } from "@codemirror/view";
 import {
@@ -183,15 +185,12 @@ function SettingsModal({
               </div>
             )}
             {tab === "docs" && (
-              <div className="flex h-72 flex-col gap-2">
-                <p className="text-[11px] text-slate-400">Notes for {where}, in Markdown.</p>
-                <textarea
-                  value={draft.description}
-                  onChange={(e) => set({ description: e.target.value })}
-                  placeholder={`What ${where} covers, how to authenticate, test data to use…`}
-                  className="no-drag min-h-0 w-full flex-1 resize-none rounded-lg border border-slate-200 bg-white p-2 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-100"
-                />
-              </div>
+              <DocsEditor
+                heightClass="h-72"
+                value={draft.description}
+                onChange={(description) => set({ description })}
+                placeholder={`What ${where} covers, how to authenticate, test data to use…`}
+              />
             )}
           </div>
           <div className="flex justify-end gap-2 pt-1">
@@ -705,27 +704,42 @@ function ItemRow({
     );
   }
 
+  const exampleCount = item.examples?.length ?? 0;
   return (
-    <div className="group flex items-center">
-      <button
-        onClick={() =>
-          item.request &&
-          loadCollectionRequest(
-            { collectionId, itemId: item.id, itemName: item.name, collectionName },
-            item.request,
-          )
-        }
-        onDoubleClick={() => setRenaming(true)}
-        style={pad}
-        className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-2 text-left transition hover:bg-slate-100 dark:hover:bg-white/[0.03]"
-        title={item.request?.url}
-      >
-        <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(item.request?.method ?? "GET"))}>
-          {item.request?.method ?? "GET"}
-        </span>
-        <span className="truncate text-xs text-slate-600 dark:text-slate-300">{item.name}</span>
-      </button>
-      {RowActions}
+    <div>
+      <div className="group flex items-center">
+        <button
+          onClick={() =>
+            item.request &&
+            loadCollectionRequest(
+              { collectionId, itemId: item.id, itemName: item.name, collectionName },
+              item.request,
+            )
+          }
+          onDoubleClick={() => setRenaming(true)}
+          style={pad}
+          className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-2 text-left transition hover:bg-slate-100 dark:hover:bg-white/[0.03]"
+          title={item.request?.url}
+        >
+          <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(item.request?.method ?? "GET"))}>
+            {item.request?.method ?? "GET"}
+          </span>
+          <span className="truncate text-xs text-slate-600 dark:text-slate-300">{item.name}</span>
+        </button>
+        {exampleCount > 0 && (
+          <button
+            onClick={() => setOpen((o) => !o)}
+            aria-expanded={open}
+            title={`${exampleCount} saved example${exampleCount === 1 ? "" : "s"}`}
+            className="no-drag mr-0.5 flex shrink-0 items-center gap-0.5 rounded px-1 text-[10px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-white/[0.05]"
+          >
+            {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            {exampleCount}
+          </button>
+        )}
+        {RowActions}
+      </div>
+      {open && exampleCount > 0 && <ExampleList collectionId={collectionId} item={item} depth={depth + 1} />}
     </div>
   );
 }

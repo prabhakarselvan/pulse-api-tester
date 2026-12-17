@@ -32,6 +32,9 @@ export interface MultipartField {
   key: string;
   kind: "text" | "file";
   value: string;
+  /** Explicit Content-Type for this part (blank: none for text, guessed for files). */
+  contentType?: string;
+  description?: string;
 }
 
 export interface Body {
@@ -109,6 +112,18 @@ export interface HttpRequest {
   description?: string;
   /** Values for `:name` path segments in the URL. */
   pathVariables?: KeyValue[];
+  /** Auto-generated headers switched off for this request (e.g. "User-Agent"). */
+  disabledAutoHeaders?: string[];
+  /** Most redirects to follow (default 10). */
+  maxRedirects?: number;
+  /** Keep method and body on 301/302 instead of switching to GET. */
+  followOriginalMethod?: boolean;
+  /** Keep Authorization when a redirect goes to another origin. */
+  followAuthHeader?: boolean;
+  /** Neither send nor store cookie-jar cookies. */
+  disableCookieJar?: boolean;
+  /** "" / "auto" or "http1" (HTTP/1.1 only). */
+  httpVersion?: "" | "auto" | "http1";
 }
 
 export interface Timings {
@@ -231,6 +246,20 @@ export interface SavedEnvironment {
   updatedAt: number;
 }
 
+/** A response saved with a collection request (Postman "example"). */
+export interface SavedExample {
+  id: string;
+  name: string;
+  /** The request as it was when the example was saved. */
+  request: HttpRequest;
+  status: number;
+  statusText: string;
+  headers: KeyValue[];
+  body: string;
+  contentType?: string | null;
+  savedAt: number;
+}
+
 export interface CollectionItem {
   id: string;
   name: string;
@@ -244,6 +273,8 @@ export interface CollectionItem {
   /** Folder scripts, run for every request inside the folder. */
   preRequestScript?: string;
   postResponseScript?: string;
+  /** Saved example responses (requests only). */
+  examples?: SavedExample[];
 }
 
 export interface Collection {

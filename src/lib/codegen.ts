@@ -172,7 +172,8 @@ export function toCurl(req: HttpRequest): string {
   for (const h of effectiveHeaders(req)) lines.push(`  -H ${sq(`${h.key}: ${h.value}`)}`);
   if (req.body.mode === "multipart") {
     for (const f of req.body.multipart.filter((f) => f.enabled && f.key)) {
-      lines.push(f.kind === "file" ? `  -F ${sq(`${f.key}=@${f.value}`)}` : `  -F ${sq(`${f.key}=${f.value}`)}`);
+      const type = f.contentType?.trim() ? `;type=${f.contentType.trim()}` : "";
+      lines.push(f.kind === "file" ? `  -F ${sq(`${f.key}=@${f.value}${type}`)}` : `  -F ${sq(`${f.key}=${f.value}${type}`)}`);
     }
   } else if (req.body.mode === "binary" && req.body.binaryPath) {
     lines.push(`  --data-binary ${sq(`@${req.body.binaryPath}`)}`);
@@ -317,7 +318,7 @@ export function parseCurl(input: string): HttpRequest | null {
   let method = "";
   let url = "";
   let bodyData = "";
-  const multipart: { key: string; kind: "text" | "file"; value: string; enabled: boolean }[] = [];
+  const multipart: { key: string; kind: "text" | "file"; value: string; enabled: boolean; contentType?: string }[] = [];
 
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -334,9 +335,22 @@ export function parseCurl(input: string): HttpRequest | null {
       const eq = raw.indexOf("=");
       if (eq > 0) {
         const key = raw.slice(0, eq);
-        const val = raw.slice(eq + 1);
+        let val = raw.slice(eq + 1);
+        // curl's ;type=… suffix sets the part's Content-Type.
+        let contentType: string | undefined;
+        const typed = /;type=([^;]+)$/.exec(val);
+        if (typed) {
+          contentType = typed[1].trim();
+          val = val.slice(0, typed.index);
+        }
         const isFile = val.startsWith("@");
-        multipart.push({ enabled: true, key, kind: isFile ? "file" : "text", value: isFile ? val.slice(1) : val });
+        multipart.push({
+          enabled: true,
+          key,
+          kind: isFile ? "file" : "text",
+          value: isFile ? val.slice(1) : val,
+          ...(contentType ? { contentType } : {}),
+        });
       }
     } else if (t === "-u" || t === "--user") {
       const [u, ...p] = next().split(":");

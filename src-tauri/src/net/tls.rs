@@ -26,7 +26,7 @@ type ClientAuth = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 /// Build a rustls client config. When `verify` is false, certificate
 /// verification is disabled (useful for self-signed / staging servers).
 /// `client_auth`, when set, presents a client certificate for mutual TLS.
-fn make_config(verify: bool, client_auth: Option<ClientAuth>) -> anyhow::Result<Arc<ClientConfig>> {
+fn make_config(verify: bool, client_auth: Option<ClientAuth>, http1_only: bool) -> anyhow::Result<Arc<ClientConfig>> {
     let provider = rustls::crypto::ring::default_provider();
 
     let builder = if verify {
@@ -58,8 +58,12 @@ fn make_config(verify: bool, client_auth: Option<ClientAuth>) -> anyhow::Result<
         None => builder.with_no_client_auth(),
     };
 
-    // Offer HTTP/2 then HTTP/1.1 via ALPN.
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Offer HTTP/2 then HTTP/1.1 via ALPN (or HTTP/1.1 only when asked).
+    config.alpn_protocols = if http1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
     Ok(Arc::new(config))
 }
 
@@ -71,12 +75,13 @@ pub async fn handshake<IO>(
     verify: bool,
     client_cert_pem: &str,
     client_key_pem: &str,
+    http1_only: bool,
 ) -> anyhow::Result<(TlsStream<IO>, TlsInfo, bool)>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     let client_auth = parse_client_auth(client_cert_pem, client_key_pem)?;
-    let connector = TlsConnector::from(make_config(verify, client_auth)?);
+    let connector = TlsConnector::from(make_config(verify, client_auth, http1_only)?);
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|_| anyhow::anyhow!("invalid server name for TLS: {host}"))?;
 

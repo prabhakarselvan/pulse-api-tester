@@ -221,6 +221,14 @@ export function AnchoredPanel({
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
   }, [anchor]);
+  // Escape closes (an input inside may use Escape itself and stop it).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return createPortal(
     <>
       <div className="fixed inset-0 z-40" onClick={onClose} />
@@ -237,10 +245,12 @@ export function AnchoredPanel({
 export function IconButton({
   className,
   children,
+  ref,
   ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { ref?: React.Ref<HTMLButtonElement> }) {
   return (
     <button
+      ref={ref}
       className={cx(
         "no-drag inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-white/[0.06] dark:hover:text-slate-200",
         className,
@@ -421,6 +431,7 @@ export function KeyValueEditor({
   varSuggestions,
   secrets = false,
   descriptions = false,
+  toolbar,
 }: {
   items: KeyValue[];
   onChange: (items: KeyValue[]) => void;
@@ -434,6 +445,8 @@ export function KeyValueEditor({
   secrets?: boolean;
   /** Offer a Description column (shown once any row has one, or on request). */
   descriptions?: boolean;
+  /** Extra controls at the left of the editor's link row (e.g. presets). */
+  toolbar?: React.ReactNode;
 }) {
   const [bulk, setBulk] = useState(false);
   const [draft, setDraft] = useState("");
@@ -498,8 +511,9 @@ export function KeyValueEditor({
 
   return (
     <div className="space-y-1">
-      {(bulkEdit || (descriptions && !descVisible)) && (
-        <div className="flex justify-end gap-3">
+      {(bulkEdit || (descriptions && !descVisible) || toolbar) && (
+        <div className="flex items-center justify-end gap-3">
+          {toolbar && <div className="mr-auto flex items-center">{toolbar}</div>}
           {descriptions && !descVisible && (
             <button
               onClick={() => setShowDesc(true)}

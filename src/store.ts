@@ -72,7 +72,8 @@ export type BuilderTab =
   | "auth"
   | "body"
   | "scripts"
-  | "network";
+  | "network"
+  | "docs";
 export type ResponseTab =
   | "body"
   | "headers"
@@ -358,7 +359,7 @@ interface State {
   updateCollectionItem: (
     collectionId: string,
     itemId: string,
-    partial: Partial<Pick<CollectionItem, "auth" | "description" | "preRequestScript" | "postResponseScript">>,
+    partial: Partial<Pick<CollectionItem, "auth" | "description" | "preRequestScript" | "postResponseScript" | "examples">>,
   ) => Promise<void>;
   // Per-item housekeeping (rename / duplicate / delete / folder auth).
   renameCollectionItem: (collectionId: string, itemId: string, name: string) => Promise<void>;

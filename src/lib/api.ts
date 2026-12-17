@@ -114,8 +114,15 @@ export const setCookie = (url: string, setCookie: string) => invoke<void>("set_c
 export const removeCookiesForUrl = (url: string, name?: string) =>
   invoke<number>("remove_cookies_for_url", { url, name: name ?? null });
 export const cookiesEnabled = () => invoke<boolean>("cookies_enabled");
+/** Small UI preferences kept in the app database (namespaced on the backend). */
+export const getUiPref = (key: string) => invoke<string | null>("get_ui_pref", { key });
+export const setUiPref = (key: string, value: string | null) => invoke<void>("set_ui_pref", { key, value });
+/** Headers Pulse adds to every HTTP request that doesn't set them. */
+export const defaultRequestHeaders = () => invoke<KeyValue[]>("default_request_headers");
 /** Store a rendered pm.visualizer page; returns the id it is served under. */
 export const setVisualization = (html: string) => invoke<string>("set_visualization", { html });
+/** Store a PDF body (base64) for the Preview tab; returns its pulseviz id. */
+export const setPdfPreview = (base64: string) => invoke<string>("set_pdf_preview", { base64 });
 export const setCookiesEnabled = (enabled: boolean) =>
   invoke<void>("set_cookies_enabled", { enabled });
 
