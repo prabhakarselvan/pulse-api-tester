@@ -21,7 +21,9 @@
     "@uiw/react-codemirror": "^4.23.7",
     "buffer": "^6.0.3",
     "clsx": "^2.1.1",
+    "cm6-graphql": "1.0.0",
     "crypto-js": "^4.2.0",
+    "graphql": "16.15.0",
     "handlebars": "^4.7.10",
     "js-yaml": "^5.5.0",
     "lodash": "^4.18.1",
@@ -41,6 +43,6 @@
     "esbuild": "^0.28.2",
     "tailwindcss": "^4.0.0",
     "typescript": "~6.0.3",
-    "vite": "^8.0.16"
+    "vite": "^8.3.8"
   }
 }

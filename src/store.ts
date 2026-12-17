@@ -91,7 +91,9 @@ export type ResponseTab =
 export type BodyView = "pretty" | "raw" | "preview" | "tree";
 
 /** Protocol the request builder is driving. */
-export type RequestMode = "http" | "ws" | "sse";
+export type RequestMode = "http" | "ws" | "sse" | "socketio";
+/** Modes that hold a live connection (WebSocket transport or SSE). */
+export const isRealtimeMode = (m: RequestMode) => m !== "http";
 
 export type RtStatus = "idle" | "connecting" | "open" | "closed" | "error";
 
@@ -101,6 +103,8 @@ export interface RtMessage {
   text: string;
   bytes?: number;
   binary?: boolean;
+  /** Binary frame contents (base64, first 1 MB). */
+  base64?: string;
   at: number;
 }
 
@@ -376,7 +380,8 @@ interface State {
   // Realtime (WebSocket / SSE) — one active connection at a time.
   rt: RealtimeState;
   rtConnect: () => Promise<void>;
-  rtSend: (text: string) => Promise<void>;
+  /** Send a frame; `binary` = `text` is base64 bytes. */
+  rtSend: (text: string, binary?: boolean) => Promise<void>;
   rtDisconnect: () => Promise<void>;
   rtClear: () => void;
   setRequestMode: (m: RequestMode) => void;
@@ -543,7 +548,7 @@ function appendMsg(
   list: RtMessage[],
   direction: RtMessage["direction"],
   text: string,
-  extra?: { bytes?: number; binary?: boolean },
+  extra?: { bytes?: number; binary?: boolean; base64?: string },
 ): RtMessage[] {
   const msg: RtMessage = {
     id: ++rtMsgSeq,
@@ -786,6 +791,7 @@ export const useStore = create<State>((set, get) => {
             messages: appendMsg(s.rt.messages, ev.direction, ev.data, {
               bytes: ev.bytes,
               binary: ev.binary,
+              ...(ev.base64 !== undefined ? { base64: ev.base64 } : {}),
             }),
           },
         }));
@@ -869,7 +875,7 @@ export const useStore = create<State>((set, get) => {
   }
   // The request's kind, as stored with it (absent/"" = HTTP).
   const modeOf = (r: HttpRequest): RequestMode =>
-    r.mode === "ws" || r.mode === "sse" ? r.mode : "http";
+    r.mode === "ws" || r.mode === "sse" || r.mode === "socketio" ? r.mode : "http";
   // Replacing the active tab's request ends any realtime connection that tab
   // owns, so a live socket never appears to belong to a different request.
   const dropOwnedRealtime = () => {
@@ -1599,7 +1605,7 @@ export const useStore = create<State>((set, get) => {
             // Older tabs kept params outside the URL; mirror them into it.
             req = normalizeUrlParams(req);
             const mode: RequestMode =
-              d.requestMode === "ws" || d.requestMode === "sse" ? d.requestMode : "http";
+              d.requestMode === "ws" || d.requestMode === "sse" || d.requestMode === "socketio" ? d.requestMode : "http";
             req.mode = mode;
             // Restore the collection link only if it's well-formed.
             const cs = d.collectionSource;
@@ -2331,7 +2337,7 @@ export const useStore = create<State>((set, get) => {
     await get().rtDisconnect();
 
     const mode = get().requestMode;
-    if (mode !== "ws" && mode !== "sse") return;
+    if (mode !== "ws" && mode !== "sse" && mode !== "socketio") return;
     let request = get().request;
     if (!request.url.trim()) {
       set({ rt: { ...freshRt(), status: "error", error: "Enter a URL to connect." } });
@@ -2350,7 +2356,7 @@ export const useStore = create<State>((set, get) => {
     set({
       rt: {
         status: "connecting",
-        protocol: mode === "ws" ? "WebSocket" : "SSE",
+        protocol: mode === "ws" ? "WebSocket" : mode === "socketio" ? "Socket.IO" : "SSE",
         connId: null,
         messages: appendMsg([], "system", `Connecting to ${request.url}…`),
         open: null,
@@ -2367,14 +2373,14 @@ export const useStore = create<State>((set, get) => {
 
     try {
       const id =
-        mode === "ws"
-          ? await api.wsConnect(request, vars, channel)
+        mode === "ws" || mode === "socketio"
+          ? await api.wsConnect({ ...request, mode }, vars, channel)
           : await api.sseConnect(request, vars, channel);
       // Only adopt the id if we're still the current attempt.
       if (myEpoch === rtEpoch) set((s) => ({ rt: { ...s.rt, connId: id } }));
       else {
         // Superseded while connecting — close the now-orphaned connection.
-        if (mode === "ws") api.wsClose(id).catch(() => {});
+        if (mode !== "sse") api.wsClose(id).catch(() => {});
         else api.sseClose(id).catch(() => {});
       }
     } catch (e) {
@@ -2382,13 +2388,13 @@ export const useStore = create<State>((set, get) => {
     }
   },
 
-  rtSend: async (text: string) => {
+  rtSend: async (text: string, binary = false) => {
     const { rt } = get();
     if (rt.status !== "open" || !rt.connId) return;
     if (rt.ownerTabId !== get().activeTabId) return; // not this tab's connection
-    if (get().requestMode !== "ws") return; // SSE is receive-only
+    if (get().requestMode === "sse" || get().requestMode === "http") return; // SSE is receive-only
     try {
-      await api.wsSend(rt.connId, text);
+      await api.wsSend(rt.connId, text, binary);
     } catch (e) {
       set((s) => ({ rt: { ...s.rt, messages: appendMsg(s.rt.messages, "error", String(e)) } }));
     }

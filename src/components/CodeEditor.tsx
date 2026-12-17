@@ -29,6 +29,16 @@ function langExtensions(lang: BodyLang): Extension[] {
   }
 }
 
+/** Completions a language registers through its language data. */
+const languageCompletionSource: CompletionSource = (ctx) => {
+  for (const src of ctx.state.languageDataAt<CompletionSource>("autocomplete", ctx.pos)) {
+    if (typeof src !== "function") continue;
+    const r = src(ctx);
+    if (r) return r;
+  }
+  return null;
+};
+
 export function CodeEditor({
   value,
   onChange,
@@ -41,6 +51,7 @@ export function CodeEditor({
   variables,
   scriptApi = false,
   onSelection,
+  extraExtensions,
 }: {
   value: string;
   onChange?: (v: string) => void;
@@ -58,6 +69,8 @@ export function CodeEditor({
   scriptApi?: boolean;
   /** Called with the selected text and its screen position (null when cleared). */
   onSelection?: (sel: { text: string; before: string; left: number; top: number; bottom: number } | null) => void;
+  /** More extensions (e.g. a language with its own completions, like GraphQL). Keep the array stable. */
+  extraExtensions?: Extension[];
 }) {
   const theme = useStore((s) => s.theme);
   // Extensions read the latest index through a ref, so a variable edit
@@ -84,6 +97,11 @@ export function CodeEditor({
     }
     if (scriptApi && !readOnly) {
       sources.push(scriptCompletionSource(getIndex), localCompletionSource, completeFromList(snippets));
+    }
+    if (extraExtensions?.length) {
+      ext.push(...extraExtensions);
+      // `override` hides a language's own completions, so ask it here too.
+      if (!readOnly) sources.push(languageCompletionSource);
     }
     // One autocompletion() per editor: it owns every source.
     if (sources.length) ext.push(autocompletion({ override: sources, icons: true }));
@@ -116,7 +134,7 @@ export function CodeEditor({
       );
     }
     return ext;
-  }, [lang, wrap, searchable, hasVars, scriptApi, readOnly, wantsSelection]);
+  }, [lang, wrap, searchable, hasVars, scriptApi, readOnly, wantsSelection, extraExtensions]);
 
   useEffect(() => {
     viewRef.current?.dispatch({ effects: refreshVars.of(null) });

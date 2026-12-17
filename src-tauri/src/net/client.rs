@@ -2167,6 +2167,7 @@ mod tests {
             follow_auth_header: false,
             disable_cookie_jar: false,
             http_version: String::new(),
+            socket_io: Default::default(),
         };
         let url = build_url(&req).unwrap();
         assert_eq!(url.scheme(), "https");
@@ -2209,6 +2210,7 @@ mod tests {
             follow_auth_header: false,
             disable_cookie_jar: false,
             http_version: String::new(),
+            socket_io: Default::default(),
         };
         let url = build_url(&req).unwrap();
         let q = url.query().unwrap();
@@ -2290,6 +2292,7 @@ mod tests {
             follow_auth_header: false,
             disable_cookie_jar: false,
             http_version: String::new(),
+            socket_io: Default::default(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
@@ -2339,6 +2342,7 @@ mod tests {
             follow_auth_header: false,
             disable_cookie_jar: false,
             http_version: String::new(),
+            socket_io: Default::default(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared

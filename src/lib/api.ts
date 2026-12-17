@@ -198,7 +198,7 @@ export type StreamEvent =
       timings: Timings;
       network: NetworkInfo;
     }
-  | { kind: "message"; direction: "sent" | "received"; data: string; bytes: number; binary: boolean }
+  | { kind: "message"; direction: "sent" | "received"; data: string; bytes: number; binary: boolean; base64?: string }
   | { kind: "info"; message: string }
   | { kind: "error"; message: string }
   | { kind: "closed"; reason: string };
@@ -212,7 +212,8 @@ export const wsConnect = (
   variables: Record<string, string>,
   onEvent: Channel<StreamEvent>,
 ) => invoke<string>("ws_connect", { request, variables: injectDynamicVars(request, variables), onEvent });
-export const wsSend = (id: string, text: string) => invoke<void>("ws_send", { id, text });
+/** Send a text frame, or with `binary` the base64 bytes in `text` as a binary frame. */
+export const wsSend = (id: string, text: string, binary = false) => invoke<void>("ws_send", { id, text, binary });
 export const wsClose = (id: string) => invoke<void>("ws_close", { id });
 export const sseConnect = (
   request: HttpRequest,

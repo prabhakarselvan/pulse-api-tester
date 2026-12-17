@@ -32,11 +32,14 @@ pub enum StreamEvent {
         network: NetworkInfo,
     },
     /// A message was sent or received. `direction` is "sent" | "received".
+    /// Binary frames carry their bytes as base64 (the first 1 MiB).
     Message {
         direction: String,
         data: String,
         bytes: usize,
         binary: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base64: Option<String>,
     },
     /// A non-message protocol event (ping/pong, retry hint, …).
     Info { message: String },
@@ -48,7 +51,118 @@ pub enum StreamEvent {
 
 enum WsCmd {
     Text(String),
+    Binary(Vec<u8>),
     Close,
+}
+
+/// Most binary bytes forwarded to the UI per frame.
+const BINARY_PREVIEW: usize = 1024 * 1024;
+
+fn binary_event(direction: &str, b: &[u8]) -> StreamEvent {
+    use base64::Engine as _;
+    let n = b.len();
+    let shown = &b[..n.min(BINARY_PREVIEW)];
+    StreamEvent::Message {
+        direction: direction.into(),
+        data: if n > BINARY_PREVIEW { format!("<{n} bytes binary; first 1 MB shown>") } else { format!("<{n} bytes binary>") },
+        bytes: n,
+        binary: true,
+        base64: Some(base64::engine::general_purpose::STANDARD.encode(shown)),
+    }
+}
+
+fn text_event(direction: &str, s: String) -> StreamEvent {
+    StreamEvent::Message { direction: direction.into(), bytes: s.len(), data: s, binary: false, base64: None }
+}
+
+// ---------------------------------------------------------------------------
+// Socket.IO over the WebSocket transport (Engine.IO v4, or v3 for Socket.IO 2).
+
+/// The namespace to join: the option, else the URL path (socket.io-client's
+/// `io("http://host/admin")`), else "/".
+fn sio_namespace(url: &Url, opts: &crate::model::SocketIoOptions) -> String {
+    let n = opts.namespace.trim();
+    let from_url = url.path().trim_end_matches('/');
+    let ns = if !n.is_empty() && n != "/" { n.to_string() } else if !from_url.is_empty() { from_url.to_string() } else { "/".to_string() };
+    if ns.starts_with('/') { ns } else { format!("/{ns}") }
+}
+
+/// Rewrite a WebSocket URL into the Engine.IO handshake URL.
+fn sio_url(mut url: Url, opts: &crate::model::SocketIoOptions) -> Url {
+    let path = opts.path.trim().trim_matches('/');
+    url.set_path(&format!("/{}/", if path.is_empty() { "socket.io" } else { path }));
+    let keep: Vec<(String, String)> = url.query_pairs().filter(|(k, _)| k != "EIO" && k != "transport").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    {
+        let mut q = url.query_pairs_mut();
+        q.clear();
+        for (k, v) in &keep {
+            q.append_pair(k, v);
+        }
+        q.append_pair("EIO", if opts.version == "v2" { "3" } else { "4" });
+        q.append_pair("transport", "websocket");
+    }
+    url
+}
+
+/// The Socket.IO CONNECT packet for a namespace (auth payload in v4 only).
+fn sio_connect_packet(ns: &str, auth: &str, v2: bool) -> String {
+    let mut p = String::from("40");
+    if ns != "/" {
+        p.push_str(ns);
+        p.push(',');
+    }
+    if !v2 && !auth.trim().is_empty() {
+        p.push_str(auth.trim());
+    }
+    p
+}
+
+#[derive(Debug, PartialEq)]
+enum SioIn {
+    /// Engine.IO opened: say this, send these frames, start a client ping (v3).
+    Open { info: String, send: Vec<String>, ping_ms: Option<u64> },
+    /// Answer straight away (a ping).
+    Reply(String),
+    /// A Socket.IO packet for the UI (without the Engine.IO "4").
+    Packet(String),
+    Close(String),
+    Ignore,
+}
+
+fn sio_in(frame: &str, ns: &str, auth: &str, v2: bool) -> SioIn {
+    let (kind, rest) = frame.split_at(frame.chars().next().map(|c| c.len_utf8()).unwrap_or(0));
+    match kind {
+        "0" => {
+            let v: serde_json::Value = serde_json::from_str(rest).unwrap_or_default();
+            let sid = v.get("sid").and_then(|x| x.as_str()).unwrap_or("?");
+            let ping = v.get("pingInterval").and_then(|x| x.as_u64()).unwrap_or(25_000);
+            let mut send = Vec::new();
+            // Socket.IO 2 joins "/" by itself; other namespaces and v4 need a CONNECT.
+            if !v2 || ns != "/" {
+                send.push(sio_connect_packet(ns, auth, v2));
+            }
+            SioIn::Open {
+                info: format!("Engine.IO session {sid} (heartbeat every {}s)", ping / 1000),
+                send,
+                ping_ms: if v2 { Some(ping.max(1000)) } else { None },
+            }
+        }
+        "2" => SioIn::Reply(format!("3{rest}")),
+        "3" | "5" | "6" => SioIn::Ignore,
+        "1" => SioIn::Close("the server closed the Socket.IO session".into()),
+        "4" => SioIn::Packet(rest.to_string()),
+        _ => SioIn::Packet(frame.to_string()),
+    }
+}
+
+/// Wait for the next client ping (Socket.IO 2 only); never fires otherwise.
+async fn next_ping(iv: &mut Option<tokio::time::Interval>) {
+    match iv {
+        Some(i) => {
+            i.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 fn ws_registry() -> &'static Mutex<HashMap<String, mpsc::UnboundedSender<WsCmd>>> {
@@ -126,7 +240,18 @@ pub async fn ws_connect(
     // Same URL rules as an HTTP send (enabled params and a query-param API key
     // appended), then coerced to ws:// or wss://.
     let built = client::build_url(&request).map_err(|e| format!("{e:#}"))?;
-    let url = normalize_ws_url(built.as_str()).map_err(|e| format!("{e:#}"))?;
+    let mut url = normalize_ws_url(built.as_str()).map_err(|e| format!("{e:#}"))?;
+    let sio = request.mode == "socketio";
+    let sio_v2 = request.socket_io.version == "v2";
+    let sio_ns = sio_namespace(&url, &request.socket_io);
+    let sio_auth = request.socket_io.auth.clone();
+    if sio {
+        if !sio_v2 && !sio_auth.trim().is_empty() {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(sio_auth.trim())
+                .map_err(|_| "The Socket.IO auth payload must be a JSON object, like {\"token\": \"…\"}.".to_string())?;
+        }
+        url = sio_url(url, &request.socket_io);
+    }
     let is_tls = url.scheme() == "wss";
 
     let conn = stream::connect_stream(&url, is_tls, &request)
@@ -160,7 +285,7 @@ pub async fn ws_connect(
 
     let status = response.status().as_u16();
     let _ = on_event.send(open_event(
-        dns, tls, connection, url.scheme().to_string(), "WebSocket", Some(status), dns_ms, tcp_ms, tls_ms,
+        dns, tls, connection, url.scheme().to_string(), if sio { "Socket.IO" } else { "WebSocket" }, Some(status), dns_ms, tcp_ms, tls_ms,
     ));
 
     let (mut write, mut read) = ws_stream.split();
@@ -173,44 +298,77 @@ pub async fn ws_connect(
         // Whether a terminal event (Closed/Error) was already emitted, so the
         // fallback below doesn't produce a duplicate "Closed" line.
         let mut announced = false;
+        let mut ping: Option<tokio::time::Interval> = None;
         loop {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(WsCmd::Text(t)) => {
-                        let bytes = t.len();
-                        if write.send(Message::Text(t.clone().into())).await.is_err() {
+                        // Socket.IO packets travel inside Engine.IO "message" frames.
+                        let frame = if sio { format!("4{t}") } else { t.clone() };
+                        if write.send(Message::Text(frame.into())).await.is_err() {
                             break;
                         }
-                        let _ = ev.send(StreamEvent::Message {
-                            direction: "sent".into(),
-                            data: t,
-                            bytes,
-                            binary: false,
-                        });
+                        let _ = ev.send(text_event("sent", t));
+                    }
+                    Some(WsCmd::Binary(b)) => {
+                        let event = binary_event("sent", &b);
+                        if write.send(Message::Binary(b.into())).await.is_err() {
+                            break;
+                        }
+                        let _ = ev.send(event);
                     }
                     Some(WsCmd::Close) | None => {
                         let _ = write.send(Message::Close(None)).await;
                         break;
                     }
                 },
+                _ = next_ping(&mut ping) => {
+                    if write.send(Message::Text("2".into())).await.is_err() {
+                        break;
+                    }
+                }
                 msg = read.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
                         let s = t.to_string();
-                        let _ = ev.send(StreamEvent::Message {
-                            direction: "received".into(),
-                            bytes: s.len(),
-                            data: s,
-                            binary: false,
-                        });
+                        if !sio {
+                            let _ = ev.send(text_event("received", s));
+                            continue;
+                        }
+                        match sio_in(&s, &sio_ns, &sio_auth, sio_v2) {
+                            SioIn::Open { info, send, ping_ms } => {
+                                let _ = ev.send(StreamEvent::Info { message: info });
+                                for f in send {
+                                    if write.send(Message::Text(f.clone().into())).await.is_err() {
+                                        break;
+                                    }
+                                    // Show the CONNECT packet like any sent packet.
+                                    let _ = ev.send(text_event("sent", f[1..].to_string()));
+                                }
+                                if let Some(ms) = ping_ms {
+                                    let mut iv = tokio::time::interval(std::time::Duration::from_millis(ms));
+                                    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                                    iv.tick().await; // the first tick is immediate
+                                    ping = Some(iv);
+                                }
+                            }
+                            SioIn::Reply(r) => {
+                                if write.send(Message::Text(r.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            SioIn::Packet(p) => {
+                                let _ = ev.send(text_event("received", p));
+                            }
+                            SioIn::Close(reason) => {
+                                let _ = ev.send(StreamEvent::Closed { reason });
+                                announced = true;
+                                break;
+                            }
+                            SioIn::Ignore => {}
+                        }
                     }
                     Some(Ok(Message::Binary(b))) => {
-                        let n = b.len();
-                        let _ = ev.send(StreamEvent::Message {
-                            direction: "received".into(),
-                            data: format!("<{n} bytes binary>"),
-                            bytes: n,
-                            binary: true,
-                        });
+                        let _ = ev.send(binary_event("received", &b));
                     }
                     Some(Ok(Message::Ping(_))) => {
                         let _ = ev.send(StreamEvent::Info { message: "ping ←".into() });
@@ -245,13 +403,24 @@ pub async fn ws_connect(
     Ok(id)
 }
 
+/// Send a text frame, or (`binary`) the base64-encoded bytes in `text` as a
+/// binary frame.
 #[tauri::command]
-pub async fn ws_send(id: String, text: String) -> Result<(), String> {
+pub async fn ws_send(id: String, text: String, binary: Option<bool>) -> Result<(), String> {
+    let cmd = if binary.unwrap_or(false) {
+        use base64::Engine as _;
+        let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        WsCmd::Binary(
+            base64::engine::general_purpose::STANDARD
+                .decode(clean)
+                .map_err(|_| "That isn't valid base64.".to_string())?,
+        )
+    } else {
+        WsCmd::Text(text)
+    };
     let reg = ws_registry().lock().await;
     match reg.get(&id) {
-        Some(tx) => tx
-            .send(WsCmd::Text(text))
-            .map_err(|_| "connection is closed".to_string()),
+        Some(tx) => tx.send(cmd).map_err(|_| "connection is closed".to_string()),
         None => Err("no such connection".to_string()),
     }
 }
@@ -383,12 +552,7 @@ pub async fn sse_connect(
                                     let _ = ev.send(if is_info {
                                         StreamEvent::Info { message: data }
                                     } else {
-                                        StreamEvent::Message {
-                                            direction: "received".into(),
-                                            bytes: data.len(),
-                                            data,
-                                            binary: false,
-                                        }
+                                        text_event("received", data)
                                     });
                                 }
                             }
@@ -501,6 +665,117 @@ mod tests {
 
     fn req_from(json: &str) -> HttpRequest {
         serde_json::from_str(json).expect("valid request json")
+    }
+
+    fn sio_opts(json: &str) -> crate::model::SocketIoOptions {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn socketio_url_namespace_and_packets() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let none = sio_opts("{}");
+        assert_eq!(sio_url(u("ws://h:3000/admin?token=1"), &none).as_str(), "ws://h:3000/socket.io/?token=1&EIO=4&transport=websocket");
+        assert_eq!(sio_url(u("wss://h/?EIO=9"), &sio_opts(r#"{"path":"/rt/","version":"v2"}"#)).as_str(), "wss://h/rt/?EIO=3&transport=websocket");
+        assert_eq!(sio_namespace(&u("ws://h/admin"), &none), "/admin", "the URL path is the namespace");
+        assert_eq!(sio_namespace(&u("ws://h/"), &none), "/");
+        assert_eq!(sio_namespace(&u("ws://h/admin"), &sio_opts(r#"{"namespace":"chat"}"#)), "/chat", "an explicit namespace wins");
+        assert_eq!(sio_connect_packet("/", "", false), "40");
+        assert_eq!(sio_connect_packet("/admin", r#"{"t":1}"#, false), r#"40/admin,{"t":1}"#);
+        assert_eq!(sio_connect_packet("/admin", r#"{"t":1}"#, true), "40/admin,", "no auth payload in v2");
+        let open = r#"0{"sid":"abc","pingInterval":25000}"#;
+        assert_eq!(sio_in(open, "/", "", false), SioIn::Open { info: "Engine.IO session abc (heartbeat every 25s)".into(), send: vec!["40".into()], ping_ms: None });
+        assert_eq!(sio_in(open, "/", "", true), SioIn::Open { info: "Engine.IO session abc (heartbeat every 25s)".into(), send: vec![], ping_ms: Some(25_000) }, "v2 joins / by itself and pings");
+        assert_eq!(sio_in("2", "/", "", false), SioIn::Reply("3".into()));
+        assert_eq!(sio_in("2probe", "/", "", false), SioIn::Reply("3probe".into()));
+        assert_eq!(sio_in(r#"42["a",1]"#, "/", "", false), SioIn::Packet(r#"2["a",1]"#.into()));
+        assert_eq!(sio_in("6", "/", "", false), SioIn::Ignore);
+        assert!(matches!(sio_in("1", "/", "", false), SioIn::Close(_)));
+        assert_eq!(sio_in("", "/", "", false), SioIn::Packet(String::new()));
+    }
+
+    /// A fake Socket.IO v4 server: handshake, namespace CONNECT with auth,
+    /// server ping, events both ways, a binary frame each way, then close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socketio_session_end_to_end() {
+        use std::sync::Arc;
+        use tauri::ipc::{Channel, InvokeResponseBody};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let tx = seen_tx.clone();
+            let mut ws = tokio_tungstenite::accept_hdr_async(sock, move |req: &Request, resp: Response| {
+                let _ = tx.send(req.uri().to_string());
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            ws.send(Message::Text(r#"0{"sid":"abc","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#.into())).await.unwrap();
+            let recv = |m: Option<Result<Message, _>>| match m {
+                Some(Ok(Message::Text(t))) => t.to_string(),
+                Some(Ok(Message::Binary(b))) => format!("bin:{:?}", b.to_vec()),
+                other => format!("other:{other:?}"),
+            };
+            let connect = recv(ws.next().await);
+            let _ = seen_tx.send(connect);
+            ws.send(Message::Text(r#"40/admin,{"sid":"s1"}"#.into())).await.unwrap();
+            ws.send(Message::Text("2".into())).await.unwrap();
+            let pong = recv(ws.next().await);
+            let _ = seen_tx.send(pong);
+            ws.send(Message::Text(r#"42/admin,["hello","world"]"#.into())).await.unwrap();
+            let emit = recv(ws.next().await);
+            let _ = seen_tx.send(emit);
+            let bin = recv(ws.next().await);
+            let _ = seen_tx.send(bin);
+            ws.send(Message::Binary(vec![0u8, 1, 2, 255].into())).await.unwrap();
+            ws.send(Message::Text("1".into())).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = events.clone();
+        let ch: Channel<StreamEvent> = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(s) = body {
+                sink.lock().unwrap().push(s);
+            }
+            Ok(())
+        });
+        let req = req_from(&format!(r#"{{"url":"http://127.0.0.1:{port}/admin","mode":"socketio","socketIo":{{"auth":"{{\"token\":\"t\"}}"}}}}"#));
+        let id = ws_connect(req, None, ch).await.expect("connect");
+        let wait_for = |needle: &'static str| {
+            let events = events.clone();
+            async move {
+                for _ in 0..100 {
+                    if events.lock().unwrap().iter().any(|e| e.contains(needle)) {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                false
+            }
+        };
+        assert!(wait_for("hello").await, "event received: {:?}", events.lock().unwrap());
+        ws_send(id.clone(), r#"2/admin,["chat",1]"#.into(), None).await.unwrap();
+        ws_send(id.clone(), "AAEC/w==".into(), Some(true)).await.unwrap();
+        assert!(ws_send(id.clone(), "not base64!".into(), Some(true)).await.unwrap_err().contains("base64"));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(tokio::time::timeout(std::time::Duration::from_secs(3), seen_rx.recv()).await.unwrap().unwrap());
+        }
+        assert_eq!(seen[0], "/socket.io/?EIO=4&transport=websocket");
+        assert_eq!(seen[1], r#"40/admin,{"token":"t"}"#, "namespace CONNECT carries the auth payload");
+        assert_eq!(seen[2], "3", "server ping answered");
+        assert_eq!(seen[3], r#"42/admin,["chat",1]"#, "emits are wrapped in an Engine.IO message");
+        assert_eq!(seen[4], "bin:[0, 1, 2, 255]");
+        assert!(wait_for("closed the Socket.IO session").await);
+        let ev = events.lock().unwrap().join("\n");
+        assert!(ev.contains(r#""protocol":"Socket.IO""#), "{ev}");
+        assert!(ev.contains("Engine.IO session abc"), "{ev}");
+        assert!(ev.contains(r#""data":"0/admin,{\"sid\":\"s1\"}""#), "namespace CONNECT reply forwarded: {ev}");
+        assert!(ev.contains(r#""base64":"AAEC/w==""#), "binary carried as base64: {ev}");
+        assert!(!ev.contains(r#""data":"3""#) && !ev.contains(r#""data":"2""#), "heartbeats stay out of the log");
     }
 
     #[test]

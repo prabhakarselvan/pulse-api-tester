@@ -180,7 +180,9 @@ export interface HttpRequest {
   clientKeyPem: string;
   /** Request kind, saved with the request so WebSocket/SSE requests reopen in
    *  the right mode. Absent or "" means HTTP. */
-  mode?: "http" | "ws" | "sse" | "";
+  mode?: "http" | "ws" | "sse" | "socketio" | "";
+  /** How a Socket.IO request connects. */
+  socketIo?: SocketIoOptions;
   /** Markdown notes about this request. */
   description?: string;
   /** Values for `:name` path segments in the URL. */
@@ -365,4 +367,16 @@ export interface Collection {
   /** Scripts run before / after every request in the collection. */
   preRequestScript?: string;
   postResponseScript?: string;
+}
+
+/** Socket.IO connection options. */
+export interface SocketIoOptions {
+  /** Handshake path; "" = /socket.io */
+  path?: string;
+  /** "" or "/" = default namespace (the URL path also names one). */
+  namespace?: string;
+  /** "" / "v4" (Socket.IO 3–4 servers) or "v2" (Socket.IO 2). */
+  version?: string;
+  /** JSON object sent as the auth payload (v4). */
+  auth?: string;
 }

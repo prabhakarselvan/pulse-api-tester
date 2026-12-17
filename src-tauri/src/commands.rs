@@ -241,6 +241,7 @@ pub async fn oauth2_token(
         follow_auth_header: false,
         disable_cookie_jar: false,
         http_version: String::new(),
+        socket_io: Default::default(),
     };
 
     let resp = net::execute(token_req).await?;
@@ -848,6 +849,7 @@ pub async fn geo_lookup(ip: String) -> Result<String, String> {
         follow_auth_header: false,
         disable_cookie_jar: false,
         http_version: String::new(),
+        socket_io: Default::default(),
     };
     let res = net::execute(req).await?;
     Ok(res.body)
@@ -884,6 +886,7 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
         follow_auth_header: false,
         disable_cookie_jar: false,
         http_version: String::new(),
+        socket_io: Default::default(),
     };
     let res = net::execute(req).await?;
     if res.status >= 400 {
@@ -1009,6 +1012,9 @@ pub(crate) fn substitute_request(req: &HttpRequest, vars: &HashMap<String, Strin
     for kv in r.path_variables.iter_mut() {
         kv.value = apply_vars(&kv.value, vars);
     }
+    r.socket_io.namespace = apply_vars(&r.socket_io.namespace, vars);
+    r.socket_io.path = apply_vars(&r.socket_io.path, vars);
+    r.socket_io.auth = apply_vars(&r.socket_io.auth, vars);
     for kv in r.headers.iter_mut() {
         kv.key = apply_vars(&kv.key, vars);
         kv.value = apply_vars(&kv.value, vars);
@@ -1174,6 +1180,7 @@ mod tests {
             follow_auth_header: false,
             disable_cookie_jar: false,
             http_version: String::new(),
+            socket_io: Default::default(),
         };
 
         let out = substitute_request(&req, &vars);
@@ -1279,6 +1286,7 @@ mod tests {
             follow_auth_header: false,
             disable_cookie_jar: false,
             http_version: String::new(),
+            socket_io: Default::default(),
         };
         let out = substitute_request(&req, &vars);
         assert_eq!(out.auth.aws_access_key, "AKIDEXAMPLE");

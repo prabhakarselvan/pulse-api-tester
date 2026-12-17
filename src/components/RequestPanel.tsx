@@ -86,6 +86,7 @@ export function RequestPanel() {
     { value: "http", label: "HTTP" },
     { value: "ws", label: "WebSocket" },
     { value: "sse", label: "SSE" },
+    { value: "socketio", label: "Socket.IO" },
   ];
 
   const primaryAction = () => {
@@ -163,16 +164,16 @@ export function RequestPanel() {
         <div className="flex flex-1 items-stretch overflow-hidden rounded-lg border border-slate-200 bg-white focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:border-white/10 dark:bg-white/[0.03]">
           {/* HTTP and SSE choose a method (many event streams are POST);
               a WebSocket handshake is always GET, so it shows a label. */}
-          {requestMode !== "ws" && (
+          {requestMode !== "ws" && requestMode !== "socketio" && (
             <MethodPicker
               value={request.method}
               onChange={(method) => patch({ method })}
               title={requestMode === "sse" ? "Method for the event-stream request" : undefined}
             />
           )}
-          {requestMode === "ws" && (
+          {(requestMode === "ws" || requestMode === "socketio") && (
             <span className="flex items-center border-r border-slate-200 px-3 text-xs font-bold uppercase text-indigo-500 dark:border-white/10">
-              {requestMode}
+              {requestMode === "ws" ? "ws" : "io"}
             </span>
           )}
           <VarAutocomplete
@@ -191,7 +192,9 @@ export function RequestPanel() {
             placeholder={
               requestMode === "ws"
                 ? "wss://echo.websocket.org"
-                : requestMode === "sse"
+                : requestMode === "socketio"
+                  ? "http://localhost:3000 (add /namespace to join one)"
+                  : requestMode === "sse"
                   ? "https://api.example.com/events"
                   : "https://api.example.com/endpoint"
             }

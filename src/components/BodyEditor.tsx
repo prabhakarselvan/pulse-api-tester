@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { FileCode2, FolderOpen, Loader2, Plus, Trash2, X } from "lucide-react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useStore } from "../store";
@@ -62,6 +62,9 @@ const RAW_PLACEHOLDER: Record<string, string> = {
 const isRaw = (m: BodyMode) => (RAW_MODES as readonly string[]).includes(m);
 const tabOf = (m: BodyMode): BodyTab => (isRaw(m) ? "raw" : (m as BodyTab));
 
+// GraphQL tooling (parser, schema, editor support) loads only when used.
+const GraphQLBody = lazy(() => import("./GraphQLBody"));
+
 /** Ask for one file on disk; null if the user cancels. */
 async function pickFile(): Promise<string | null> {
   const sel = await openFileDialog({ multiple: false, directory: false });
@@ -101,14 +104,26 @@ export function BodyEditor() {
     }
   };
 
-  const beautify = () => {
+  const beautify = async () => {
     if (body.mode === "graphql") {
-      const r = beautifyJson(body.graphqlVariables);
-      if (r.ok) setBody({ graphqlVariables: r.text });
+      const { formatQuery } = await import("../lib/gqlSchema");
+      let raw = body.raw;
+      let queryErr: string | null = null;
+      if (raw.trim()) {
+        try {
+          raw = formatQuery(raw);
+        } catch (e) {
+          queryErr = e instanceof Error ? e.message : String(e);
+        }
+      }
+      const v = body.graphqlVariables.trim() ? beautifyJson(body.graphqlVariables) : { ok: true as const, text: body.graphqlVariables };
+      setBody({ raw, graphqlVariables: v.ok ? v.text : body.graphqlVariables });
       setBeautifyMsg(
-        r.ok
-          ? { text: "Variables formatted", ok: true }
-          : { text: "Variables aren't valid JSON", ok: false },
+        queryErr
+          ? { text: queryErr.startsWith("Can't") ? queryErr : `Query has a syntax error: ${queryErr}`, ok: false }
+          : v.ok
+            ? { text: "Formatted", ok: true }
+            : { text: "Query formatted; variables aren't valid JSON", ok: false },
       );
     } else if (body.mode === "soap") {
       const r = beautifyXml(body.soapEnvelope);
@@ -128,7 +143,7 @@ export function BodyEditor() {
       if (r.ok) setBody({ raw: r.text });
       setBeautifyMsg(r.ok ? { text: "Formatted", ok: true } : { text: "Invalid JSON", ok: false });
     }
-    setTimeout(() => setBeautifyMsg(null), 1600);
+    setTimeout(() => setBeautifyMsg(null), body.mode === "graphql" ? 4000 : 1600);
   };
 
   const canBeautify = ["json", "xml", "html", "graphql", "soap"].includes(body.mode);
@@ -165,7 +180,7 @@ export function BodyEditor() {
                 {beautifyMsg.text}
               </span>
             )}
-            <Button variant="ghost" className="text-xs" onClick={beautify}>
+            <Button variant="ghost" className="text-xs" onClick={() => void beautify()}>
               Beautify
             </Button>
           </div>
@@ -244,38 +259,9 @@ export function BodyEditor() {
         )}
 
         {body.mode === "graphql" && (
-          <div className="flex h-full flex-col gap-3">
-            <div className="min-h-0 flex-1">
-              <div className="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
-                Query
-              </div>
-              <Panel className="h-[calc(100%-1.5rem)] overflow-hidden">
-                <CodeEditor
-                  value={body.raw}
-                  variables={varIndex}
-              searchable
-                  onChange={(v) => setBody({ raw: v })}
-                  lang="javascript"
-                  placeholder={"query {\n  viewer { login }\n}"}
-                />
-              </Panel>
-            </div>
-            <div className="h-40 shrink-0">
-              <div className="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
-                Variables (JSON)
-              </div>
-              <Panel className="h-[calc(100%-1.5rem)] overflow-hidden">
-                <CodeEditor
-                  value={body.graphqlVariables}
-                  variables={varIndex}
-              searchable
-                  onChange={(v) => setBody({ graphqlVariables: v })}
-                  lang="json"
-                  placeholder={"{}"}
-                />
-              </Panel>
-            </div>
-          </div>
+          <Suspense fallback={<div className="p-4 text-xs text-slate-400">Loading the GraphQL editor…</div>}>
+            <GraphQLBody body={body} setBody={setBody} varIndex={varIndex} />
+          </Suspense>
         )}
 
         {body.mode === "soap" && <SoapEditor body={body} setBody={setBody} />}

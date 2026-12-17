@@ -446,6 +446,29 @@ pub struct HttpRequest {
     /// "" / "auto" (HTTP/2 when the server offers it) or "http1" (HTTP/1.1 only).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub http_version: String,
+    /// Socket.IO connection options (mode "socketio").
+    #[serde(default, skip_serializing_if = "SocketIoOptions::is_default")]
+    pub socket_io: SocketIoOptions,
+}
+
+/// How a Socket.IO request connects (Postman's Socket.IO request settings).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SocketIoOptions {
+    /// Handshake path; "" = "/socket.io".
+    pub path: String,
+    /// Namespace; "" or "/" = the default namespace.
+    pub namespace: String,
+    /// Client protocol: "" / "v4" (Socket.IO 3 and 4 servers) or "v2" (Socket.IO 2).
+    pub version: String,
+    /// JSON sent as the connection's auth payload (v4 only).
+    pub auth: String,
+}
+
+impl SocketIoOptions {
+    pub fn is_default(&self) -> bool {
+        *self == SocketIoOptions::default()
+    }
 }
 
 fn default_max_redirects() -> u32 {
