@@ -5,6 +5,8 @@ import { useStore } from "../store";
 import * as api from "../lib/api";
 import type { KeyValue, SavedEnvironment } from "../lib/types";
 import { environmentToPostman, fileStem, globalsToPostman } from "../lib/postmanExport";
+import { redactEnvironment, redactVariables, scanEnvironment, scanVariables } from "../lib/secrets";
+import { useSecretGuard } from "./SecretGuard";
 import {
   AnchoredPanel,
   BodyPortal,
@@ -178,7 +180,8 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
       flash(e instanceof Error ? e.message : String(e), false);
     }
   };
-  const doExport = async (name: string, json: string, suffix: string) => {
+  const { guard, element: guardElement } = useSecretGuard();
+  const writeExport = async (name: string, json: string, suffix: string, note: string) => {
     const path = await saveDialog({
       defaultPath: `${fileStem(name)}.${suffix}.json`,
       filters: [{ name: "JSON", extensions: ["json"] }],
@@ -186,10 +189,27 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
     if (!path) return;
     try {
       await api.writeFile(path, json);
-      flash(`Exported to ${path.split(/[\\/]/).pop()}. Secret values are included in the file.`);
+      flash(`Exported to ${path.split(/[\\/]/).pop()}.${note ? ` ${note}` : ""}`);
     } catch (e) {
       flash(`Export failed: ${e instanceof Error ? e.message : String(e)}`, false);
     }
+  };
+  const secretNote = (redact: boolean, n: number) => (!n ? "" : redact ? `${n} secret${n === 1 ? " was" : "s were"} left out.` : `It includes ${n} secret${n === 1 ? "" : "s"}.`);
+  const exportEnv = (env: SavedEnvironment) => {
+    const findings = scanEnvironment(env);
+    guard({
+      what: `“${env.name || "Environment"}”`,
+      findings,
+      exportWith: (redact) => writeExport(env.name, environmentToPostman(redact ? redactEnvironment(env) : env), "postman_environment", secretNote(redact, findings.length)),
+    });
+  };
+  const exportGlobals = (vars: KeyValue[]) => {
+    const findings = scanVariables(vars, "Globals");
+    guard({
+      what: "Globals",
+      findings,
+      exportWith: (redact) => writeExport("Globals", globalsToPostman(redact ? redactVariables(vars) : vars), "postman_globals", secretNote(redact, findings.length)),
+    });
   };
 
   // Two-step delete: the first click arms it for 3 seconds.
@@ -211,6 +231,7 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
 
   return (
     <BodyPortal>
+    {guardElement}
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
       onClick={onClose}
@@ -295,7 +316,7 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">Globals</span>
                   <IconButton
-                    onClick={() => doExport("Globals", globalsToPostman(globalsDraft), "postman_globals")}
+                    onClick={() => exportGlobals(globalsDraft)}
                     title="Export as a Postman globals file"
                   >
                     <Download size={14} />
@@ -333,7 +354,7 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
                   </span>
                   <div className="flex items-center">
                     <IconButton
-                      onClick={() => doExport(editing.name, environmentToPostman(editing), "postman_environment")}
+                      onClick={() => exportEnv(editing)}
                       title="Export as a Postman environment file"
                     >
                       <Download size={14} />

@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useRef, useEffect } from "react";
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -27,6 +28,9 @@ import { CodeEditor } from "./CodeEditor";
 import { insertSnippet, SnippetMenu } from "./Snippets";
 import { DocsEditor } from "./Docs";
 import { ExampleList } from "./Examples";
+import { useSecretGuard } from "./SecretGuard";
+import { redactCollection, redactEnvironment, redactVariables, scanCollection, scanEnvironment, scanVariables } from "../lib/secrets";
+import { collectionDocsHtml } from "../lib/docsExport";
 import { MockServerModal } from "./MockServer";
 import { PerfTestModal } from "./PerfTest";
 import { useVarIndex } from "./useVarIndex";
@@ -83,16 +87,25 @@ function useExpanded(id: string): [boolean, (v: boolean | ((o: boolean) => boole
 }
 
 /** Ask where to save, write the file, and describe the outcome. */
-async function exportToFile(defaultName: string, contents: string): Promise<{ text: string; ok: boolean } | null> {
-  const path = await saveDialog({ defaultPath: defaultName, filters: [{ name: "JSON", extensions: ["json"] }] });
+async function exportToFile(
+  defaultName: string,
+  contents: string,
+  note = "",
+  filter: { name: string; extensions: string[] } = { name: "JSON", extensions: ["json"] },
+): Promise<{ text: string; ok: boolean } | null> {
+  const path = await saveDialog({ defaultPath: defaultName, filters: [filter] });
   if (!path) return null;
   try {
     await writeFile(path, contents);
-    return { text: `Exported to ${path.split(/[\\/]/).pop()}. Secret values are included in the file.`, ok: true };
+    return { text: `Exported to ${path.split(/[\\/]/).pop()}.${note ? ` ${note}` : ""}`, ok: true };
   } catch (e) {
     return { text: `Export failed: ${e instanceof Error ? e.message : String(e)}`, ok: false };
   }
 }
+
+/** The note after an export that was secret-scanned. */
+const secretNote = (redact: boolean, found: number) =>
+  !found ? "" : redact ? `${found} secret${found === 1 ? " was" : "s were"} left out.` : `It includes ${found} secret${found === 1 ? "" : "s"}.`;
 
 /** Settings a collection or folder can carry. */
 interface ContainerSettings {
@@ -302,15 +315,34 @@ export function CollectionsPanel() {
   const [importOpen, setImportOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [exportNote, setExportNote] = useState<{ text: string; ok: boolean } | null>(null);
-  const exportAll = async () => {
+  const showNote = (res: { text: string; ok: boolean } | null) => {
+    if (!res) return;
+    setExportNote(res);
+    setTimeout(() => setExportNote(null), 5000);
+  };
+  const { guard, element: guardElement } = useSecretGuard();
+  const exportAll = () => {
     const st = useStore.getState();
     const day = new Date().toISOString().slice(0, 10);
-    const res = await exportToFile(
-      `Pulse backup ${day}.json`,
-      backupToPostman(st.collections, st.envs, st.globals),
-    );
-    if (res) setExportNote(res);
-    if (res) setTimeout(() => setExportNote(null), 4000);
+    const findings = [
+      ...st.collections.flatMap((c) => scanCollection(c).map((f) => ({ ...f, where: `${c.name} › ${f.where}` }))),
+      ...st.envs.flatMap((e) => scanEnvironment(e)),
+      ...scanVariables(st.globals, "Globals"),
+    ];
+    guard({
+      what: "The backup",
+      findings,
+      exportWith: async (redact) =>
+        showNote(
+          await exportToFile(
+            `Pulse backup ${day}.json`,
+            redact
+              ? backupToPostman(st.collections.map(redactCollection), st.envs.map(redactEnvironment), redactVariables(st.globals))
+              : backupToPostman(st.collections, st.envs, st.globals),
+            secretNote(redact, findings.length),
+          ),
+        ),
+    });
   };
   const [error, setError] = useState<string | null>(null);
 
@@ -399,11 +431,13 @@ export function CollectionsPanel() {
             isRenaming={c.id === renamingId}
             onStartRenaming={() => setRenamingId(c.id)}
             onStopRenaming={() => setRenamingId(null)}
+            onNote={showNote}
           />
         ))
       )}
 
       {importOpen && <ImportModal onClose={() => setImportOpen(false)} />}
+      {guardElement}
     </div>
     </RenameContext.Provider>
   );
@@ -421,13 +455,16 @@ function CollectionRow({
   isRenaming,
   onStartRenaming,
   onStopRenaming,
+  onNote,
 }: {
   collection: Collection;
   forceOpen?: boolean;
   isRenaming?: boolean;
   onStartRenaming?: () => void;
   onStopRenaming?: () => void;
+  onNote?: (n: { text: string; ok: boolean } | null) => void;
 }) {
+  const { guard, element: guardElement } = useSecretGuard();
   const [open, setOpen] = useExpanded(collection.id);
   const isOpen = forceOpen || open;
   const [adding, setAdding] = useState(false);
@@ -469,8 +506,32 @@ function CollectionRow({
     {
       label: "Export (Postman v2.1)…",
       icon: <Download size={13} />,
-      onSelect: () =>
-        void exportToFile(`${fileStem(collection.name)}.postman_collection.json`, collectionToPostman(collection)),
+      onSelect: () => {
+        const findings = scanCollection(collection);
+        guard({
+          what: `“${collection.name}”`,
+          findings,
+          exportWith: async (redact) =>
+            onNote?.(
+              await exportToFile(
+                `${fileStem(collection.name)}.postman_collection.json`,
+                collectionToPostman(redact ? redactCollection(collection) : collection),
+                secretNote(redact, findings.length),
+              ),
+            ),
+        });
+      },
+    },
+    {
+      label: "Export docs (HTML)…",
+      icon: <BookOpen size={13} />,
+      onSelect: async () =>
+        onNote?.(
+          await exportToFile(`${fileStem(collection.name)} docs.html`, collectionDocsHtml(collection), "Credentials were left out.", {
+            name: "HTML",
+            extensions: ["html"],
+          }),
+        ),
     },
     {
       label: "Delete collection",
@@ -592,6 +653,7 @@ function CollectionRow({
           </>
         )}
       </div>
+      {guardElement}
       {mockOpen && <MockServerModal collectionId={collection.id} onClose={() => setMockOpen(false)} />}
       {perfOpen && <PerfTestModal collectionId={collection.id} onClose={() => setPerfOpen(false)} />}
       {settingsOpen && (
