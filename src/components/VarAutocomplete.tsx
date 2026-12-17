@@ -36,6 +36,7 @@ export function VarAutocomplete({
   placeholder,
   spellCheck,
   ariaLabel,
+  onPasteText,
 }: {
   value: string;
   onValueChange: (v: string) => void;
@@ -45,6 +46,8 @@ export function VarAutocomplete({
   placeholder?: string;
   spellCheck?: boolean;
   ariaLabel?: string;
+  /** Handle pasted text; return true when it was used (the paste is then cancelled). */
+  onPasteText?: (text: string) => boolean;
 }) {
   const index = useVarIndex();
   const ref = useRef<HTMLInputElement>(null);
@@ -225,6 +228,9 @@ export function VarAutocomplete({
             compute();
             syncScroll();
           });
+        }}
+        onPaste={(e) => {
+          if (onPasteText?.(e.clipboardData.getData("text"))) e.preventDefault();
         }}
         onClick={compute}
         onScroll={syncScroll}

@@ -34,6 +34,8 @@ const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 export function RequestPanel() {
   const request = useStore((s) => s.request);
   const patch = useStore((s) => s.patch);
+  const setRequest = useStore((s) => s.setRequest);
+  const [curlNote, setCurlNote] = useState<string | null>(null);
   const send = useStore((s) => s.send);
   const loading = useStore((s) => s.loading);
   const builderTab = useStore((s) => s.builderTab);
@@ -188,6 +190,17 @@ export function RequestPanel() {
               })
             }
             onEnter={primaryAction}
+            // Pasting a cURL command fills in the whole request (like Postman).
+            onPasteText={(text) => {
+              if (!/^\s*curl\s/i.test(text)) return false;
+              const parsed = parseCurl(text);
+              if (!parsed) return false;
+              setRequest({ ...parsed, mode: requestMode === "http" ? parsed.mode : "http" });
+              if (requestMode !== "http") setRequestMode("http");
+              setCurlNote(`Imported from cURL: ${parsed.method} with ${parsed.headers.length} header${parsed.headers.length === 1 ? "" : "s"}${parsed.body.mode !== "none" ? " and a body" : ""}.`);
+              setTimeout(() => setCurlNote(null), 4000);
+              return true;
+            }}
             suggestions={varSuggestions}
             placeholder={
               requestMode === "ws"
@@ -235,6 +248,12 @@ export function RequestPanel() {
           </Button>
         )}
       </div>
+
+      {curlNote && (
+        <div role="status" className="-mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+          {curlNote}
+        </div>
+      )}
 
       {/* Undefined-variable hint: the most common reason a request "doesn't work". */}
       {undef.length > 0 && <UndefinedVarBar names={undef} activeEnv={activeEnv} />}
