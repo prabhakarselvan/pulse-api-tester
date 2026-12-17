@@ -16,6 +16,7 @@ import type {
 import type { StreamEvent } from "./lib/api";
 import { defaultRequest } from "./lib/samples";
 import { parsePostman } from "./lib/postman";
+import { looksLikeHar, looksLikeInsomnia, parseHar, parseInsomnia } from "./lib/importers";
 import { parseOpenApi } from "./lib/openapi";
 import { resolveRequestAuth } from "./lib/authResolve";
 import {
@@ -135,21 +136,59 @@ export interface RunnerResult {
   id: string;
   name: string;
   method: string;
+  url?: string;
+  /** 0-based iteration this result belongs to. */
+  iteration: number;
   status?: number;
   ok: boolean;
   timeMs: number;
   testsPassed: number;
   testsFailed: number;
+  tests?: TestResult[];
   error?: string;
 }
 
-/** State of an in-progress / completed collection run. */
+/** A request offered in the runner's setup list. */
+export interface RunnerItem {
+  id: string;
+  name: string;
+  /** Folder path, e.g. "Users / Admin" ("" at the top level). */
+  path: string;
+  method: string;
+  selected: boolean;
+}
+
+export interface RunOptions {
+  iterations: number;
+  /** Pause between requests, in ms. */
+  delayMs: number;
+  /** Rows from a CSV/JSON data file: one per iteration (pm.iterationData). */
+  data: Record<string, string>[] | null;
+  dataFileName?: string;
+  stopOnFailure: boolean;
+  /** Save variable changes scripts make (environment, collection, globals). */
+  keepVariables: boolean;
+}
+
+/** The collection runner: configure (setup), then run. */
 export interface RunnerState {
+  phase: "setup" | "running" | "done";
+  collectionId: string;
+  /** Set when only one folder of the collection is being run. */
+  folderId?: string;
   collectionName: string;
+  /** What is being run: the collection, or "Folder · name". */
+  scopeLabel: string;
+  items: RunnerItem[];
+  options: RunOptions;
   running: boolean;
   total: number;
   done: number;
+  iteration: number;
   results: RunnerResult[];
+  startedAt?: number;
+  finishedAt?: number;
+  stopped?: boolean;
 }
 
 /** A monitored endpoint, polled while the app is open. */
@@ -198,6 +237,33 @@ export interface Tab {
   testResults: TestResult[];
   scriptLogs: LogLine[];
   visualizer: VisualizerOutput | null;
+  /** The name + request as last opened or saved; differs ⇒ unsaved changes. */
+  baseline?: { name: string; request: HttpRequest } | null;
+}
+
+/** Deep equality for plain JSON data (requests). */
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    // undefined and "" / missing optional fields count as equal
+    return (a === undefined || a === "") && (b === undefined || b === "");
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    const bb = b as unknown[];
+    return a.length === bb.length && a.every((v, i) => jsonEqual(v, bb[i]));
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const keys = new Set([...Object.keys(ao), ...Object.keys(bo)]);
+  for (const k of keys) if (!jsonEqual(ao[k], bo[k])) return false;
+  return true;
+}
+
+/** True when a tab's request (or name) differs from what was last opened or saved. */
+export function tabIsDirty(name: string, request: HttpRequest, baseline: Tab["baseline"]): boolean {
+  if (!baseline) return false;
+  return name.trim() !== baseline.name.trim() || !jsonEqual(request, baseline.request);
 }
 
 /** Tiny localStorage helper (persists simple UI prefs). */
@@ -236,6 +302,10 @@ interface State {
   scriptLogs: LogLine[];
   /** pm.visualizer.set output for the active tab's last response. */
   visualizer: VisualizerOutput | null;
+  /** Active tab's name + request as last opened/saved (unsaved-changes check). */
+  baseline: Tab["baseline"];
+  /** A tab whose close is waiting for a second click (it has unsaved changes). */
+  closeArmedTabId: string | null;
 
   // Global variables (Postman "Globals"), independent of the environment.
   globals: KeyValue[];
@@ -257,7 +327,14 @@ interface State {
   activeTabId: string;
   newTab: () => void;
   closeTab: (id: string) => void;
+  /** Close, but a tab with unsaved changes needs a second request within 3s. */
+  requestCloseTab: (id: string) => void;
   switchTab: (id: string) => void;
+  duplicateTab: (id: string) => void;
+  /** Close every other tab (or all) except those with unsaved changes; returns how many were kept. */
+  closeOtherTabs: (keepId: string | null) => number;
+  reopenClosedTab: () => void;
+  closedTabCount: number;
   updateTab: (tabId: string, partial: Partial<Omit<Tab, "id">>) => void;
 
   // The request being edited + its result (active tab's live state).
@@ -328,7 +405,14 @@ interface State {
 
   // Collection runner (request chaining).
   runnerState: RunnerState | null;
-  runCollection: (collectionId: string) => Promise<void>;
+  /** Open the runner for a collection (or one folder of it), ready to configure. */
+  runCollection: (collectionId: string, folderId?: string) => Promise<void>;
+  setRunnerItems: (items: RunnerItem[]) => void;
+  setRunnerOptions: (partial: Partial<RunOptions>) => void;
+  /** Run the selected requests with the current options. */
+  startRun: () => Promise<void>;
+  /** Stop a run in progress (results so far are kept). */
+  stopRun: () => void;
   closeRunner: () => void;
 
   // Endpoint monitors.
@@ -346,6 +430,15 @@ interface State {
   addToCollection: (collectionId: string, name: string) => Promise<void>;
   /** Copy a whole collection (fresh ids), named "<name> copy". */
   duplicateCollection: (collectionId: string) => Promise<void>;
+  /** Move a request/folder: into `parentId` (null = top level) of `toCollectionId`,
+   *  before `beforeId` (null = at the end). Returns false when the move isn't allowed. */
+  moveCollectionItem: (
+    fromCollectionId: string,
+    itemId: string,
+    toCollectionId: string,
+    parentId: string | null,
+    beforeId: string | null,
+  ) => Promise<boolean>;
   /** Create a folder at the collection root or inside `parentId`; returns its id. */
   addFolder: (collectionId: string, parentId: string | null, name: string) => Promise<string | null>;
   /** Save the current request as a new item in a collection (root or folder). */
@@ -387,10 +480,11 @@ interface State {
   setBodyView: (v: BodyView) => void;
 }
 
-const freshTab = (): Tab => ({
+const freshTab = (): Tab => freshTabWith(defaultRequest());
+const freshTabWith = (request: HttpRequest): Tab => ({
   id: crypto.randomUUID(),
   name: "",
-  request: defaultRequest(),
+  request,
   response: null,
   error: null,
   loading: false,
@@ -405,6 +499,8 @@ const freshTab = (): Tab => ({
   testResults: [],
   scriptLogs: [],
   visualizer: null,
+  // A new tab starts clean; edits make it "unsaved".
+  baseline: { name: "", request },
 });
 
 const flatFromTab = (t: Tab) => ({
@@ -424,6 +520,7 @@ const flatFromTab = (t: Tab) => ({
   testResults: t.testResults,
   scriptLogs: t.scriptLogs,
   visualizer: t.visualizer ?? null,
+  baseline: t.baseline ?? null,
 });
 
 // Realtime message helpers (module-level; no store access needed).
@@ -461,6 +558,9 @@ function appendMsg(
 // Monotonic token: each collection run (or runner close) bumps it so a stale,
 // still-in-flight run can't write its results into a newer run's state.
 let runToken = 0;
+// Recently closed tabs, newest last (⌘⇧T reopens).
+const closedTabs: Tab[] = [];
+let closeArmTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Monitors that are mid-check (prevents overlapping polls of the same endpoint).
 const monitorInFlight = new Set<string>();
@@ -568,19 +668,33 @@ function prepareLoaded(r: HttpRequest): HttpRequest {
 /** Flatten a collection tree into an ordered list of its requests. */
 function flattenRequests(
   items: CollectionItem[],
-): { id: string; name: string; request: HttpRequest }[] {
-  const out: { id: string; name: string; request: HttpRequest }[] = [];
-  const walk = (list: CollectionItem[]) => {
-    for (const it of list) {
-      if (it.kind === "request" && it.request) {
-        out.push({ id: it.id, name: it.name, request: it.request });
-      }
-      if (it.children?.length) walk(it.children);
-    }
-  };
-  walk(items);
+  path = "",
+): { id: string; name: string; path: string; request: HttpRequest }[] {
+  const out: { id: string; name: string; path: string; request: HttpRequest }[] = [];
+  for (const it of items) {
+    if (it.kind === "request" && it.request) out.push({ id: it.id, name: it.name, path, request: it.request });
+    if (it.children?.length) out.push(...flattenRequests(it.children, path ? `${path} / ${it.name}` : it.name));
+  }
   return out;
 }
+
+function findFolder(items: CollectionItem[], id: string, path = ""): { item: CollectionItem; path: string } | null {
+  for (const it of items) {
+    const here = path ? `${path} / ${it.name}` : it.name;
+    if (it.id === id) return { item: it, path: here };
+    const hit = it.children?.length ? findFolder(it.children, id, here) : null;
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const DEFAULT_RUN_OPTIONS: RunOptions = {
+  iterations: 1,
+  delayMs: 0,
+  data: null,
+  stopOnFailure: false,
+  keepVariables: true,
+};
 
 // Per-tab request tokens: bumping invalidates any in-flight send/profile for
 // that tab so a stale result never lands on a reset / reloaded request.
@@ -612,10 +726,40 @@ export const useStore = create<State>((set, get) => {
       testResults: s.testResults,
       scriptLogs: s.scriptLogs,
       visualizer: s.visualizer,
+      baseline: s.baseline,
     };
   };
   const commitActive = (): Tab[] =>
     get().tabs.map((t) => (t.id === get().activeTabId ? snapshotActive() : t));
+
+  // Open a saved / collection / history request. If it's already open in a
+  // tab, switch to that tab. Otherwise replace the active tab when it has no
+  // unsaved changes (like Postman's preview tab), or open a new tab so those
+  // changes are never lost.
+  const openLoaded = (
+    fields: Pick<Tab, "name" | "request" | "requestMode"> & Partial<Pick<Tab, "activeId" | "collectionSource">>,
+    isSame?: (t: Tab) => boolean,
+  ) => {
+    const st = get();
+    const committed = commitActive();
+    if (isSame) {
+      const open = committed.find(isSame);
+      if (open) {
+        if (open.id !== st.activeTabId) get().switchTab(open.id);
+        return;
+      }
+    }
+    const baseline = { name: fields.name, request: fields.request };
+    if (tabIsDirty(st.requestName, st.request, st.baseline)) {
+      const tab: Tab = { ...freshTab(), ...fields, baseline };
+      set({ tabs: [...committed, tab], activeTabId: tab.id, ...flatFromTab(tab) });
+    } else {
+      dropOwnedRealtime();
+      bumpToken(st.activeTabId);
+      set({ ...flatFromTab({ ...freshTab(), ...fields, baseline }) });
+    }
+    persistTabs();
+  };
 
   // Dispatch a realtime stream event into the `rt` slice.
   const handleStreamEvent = (ev: StreamEvent) => {
@@ -683,6 +827,8 @@ export const useStore = create<State>((set, get) => {
             id: t.id,
             name: t.name,
             request: t.request,
+            // Only tabs with unsaved changes need their baseline stored.
+            ...(tabIsDirty(t.name, t.request, t.baseline) ? { baseline: t.baseline } : {}),
             activeId: t.activeId,
             requestMode: t.requestMode,
             // Keep the tab linked to its collection item so Save still
@@ -885,6 +1031,8 @@ export const useStore = create<State>((set, get) => {
   setSidebarQuery: (q) => set({ sidebarQuery: q }),
 
   scriptVars: {},
+  closeArmedTabId: null,
+  closedTabCount: 0,
 
   ...flatFromTab(first),
   tabs: [first],
@@ -981,120 +1129,211 @@ export const useStore = create<State>((set, get) => {
     runToken++; // stop any in-flight run from writing further
     set({ runnerState: null });
   },
-  runCollection: async (collectionId) => {
+  runCollection: async (collectionId, folderId) => {
     const col = get().collections.find((c) => c.id === collectionId);
     if (!col) return;
-    const myToken = ++runToken; // supersede any run already in progress
-    const flat = flattenRequests(col.items);
-    if (!flat.length) {
-      set({ runnerState: { collectionName: col.name, running: false, total: 0, done: 0, results: [] } });
-      return;
+    runToken++; // a new setup supersedes any run in progress
+    let flat = flattenRequests(col.items);
+    let scopeLabel = col.name;
+    if (folderId) {
+      const f = findFolder(col.items, folderId);
+      if (f) {
+        flat = flattenRequests(f.item.children ?? [], f.path);
+        scopeLabel = `${col.name} · ${f.item.name}`;
+      }
     }
+    const prev = get().runnerState;
     set({
-      runnerState: { collectionName: col.name, running: true, total: flat.length, done: 0, results: [] },
+      runnerState: {
+        phase: "setup",
+        collectionId,
+        folderId,
+        collectionName: col.name,
+        scopeLabel,
+        items: flat.map((f) => ({ id: f.id, name: f.name, path: f.path, method: f.request.method, selected: true })),
+        // Keep the last options for the same collection (handy for reruns).
+        options: prev && prev.collectionId === collectionId ? prev.options : { ...DEFAULT_RUN_OPTIONS },
+        running: false,
+        total: 0,
+        done: 0,
+        iteration: 0,
+        results: [],
+      },
     });
+  },
 
-    // Variables are threaded in memory through the run (scripts can set them
-    // for later requests); saved environments, globals and collection
-    // variables are not changed by a run.
+  setRunnerItems: (items) => {
+    const st = get().runnerState;
+    if (st && st.phase === "setup") set({ runnerState: { ...st, items } });
+  },
+
+  setRunnerOptions: (partial) => {
+    const st = get().runnerState;
+    if (st) set({ runnerState: { ...st, options: { ...st.options, ...partial } } });
+  },
+
+  stopRun: () => {
+    runToken++;
+    const st = get().runnerState;
+    if (st && st.running) set({ runnerState: { ...st, running: false, phase: "done", stopped: true, finishedAt: Date.now() } });
+  },
+
+  startRun: async () => {
+    const st0 = get().runnerState;
+    if (!st0) return;
+    const col = get().collections.find((c) => c.id === st0.collectionId);
+    if (!col) return;
+    const byId = new Map(flattenRequests(col.items).map((f) => [f.id, f]));
+    const order = st0.items.filter((it) => it.selected && byId.has(it.id)).map((it) => byId.get(it.id)!);
+    const opts = st0.options;
+    const iterations = Math.max(1, Math.min(10000, Math.round(opts.iterations) || 1));
+    const myToken = ++runToken;
+    const startedAt = Date.now();
+    set({
+      runnerState: {
+        ...st0,
+        phase: "running",
+        running: true,
+        total: order.length * iterations,
+        done: 0,
+        iteration: 0,
+        results: [],
+        startedAt,
+        finishedAt: undefined,
+        stopped: false,
+      },
+    });
+    const live = () => runToken === myToken;
+    const update = (partial: Partial<RunnerState>) => {
+      const cur = get().runnerState;
+      if (cur && live()) set({ runnerState: { ...cur, ...partial } });
+    };
+
+    // Variables thread through the run in memory (scripts can set them for
+    // later requests); with "keep variable values" the changes are saved at
+    // the end, as Postman does.
     let scopes = get().scopesFor(col.id);
+    const initial = structuredClone(scopes);
     const env = get().envs.find((e) => e.id === get().activeEnvId);
     const results: RunnerResult[] = [];
-    let i = 0;
-    let steps = 0;
+    let stop = false;
 
-    while (i < flat.length) {
-      // pm.execution.setNextRequest can loop; stop a runaway run.
-      if (++steps > flat.length * 20) {
-        results.push({
-          id: `stop#${results.length}`,
-          name: "Run stopped",
-          method: "",
-          ok: false,
-          timeMs: 0,
-          testsPassed: 0,
-          testsFailed: 0,
-          error: "Stopped after too many setNextRequest jumps — check for a loop.",
-        });
-        break;
-      }
-      const item = flat[i];
-      let next = i + 1;
-      let status: number | undefined;
-      let ok = false;
-      let error: string | undefined;
-      let testsPassed = 0;
-      let testsFailed = 0;
-      const t0 = performance.now();
-      try {
-        const r = await executeWithScripts(item.request, {
-          col,
-          itemId: item.id,
-          name: item.name,
-          scopes: { ...scopes, local: {} },
-          info: {
-            requestName: item.name,
-            requestId: item.id,
-            iteration: 0,
-            iterationCount: 1,
-            environmentName: env?.name,
-            collectionName: col.name,
-          },
-          historyRequest: item.request,
-        });
-        scopes = { ...r.scopes, local: {} };
-        testsPassed = r.tests.filter((t) => t.passed && !t.skipped).length;
-        testsFailed = r.tests.filter((t) => !t.passed).length;
-        if (r.skipped) {
-          ok = true;
-          error = "Skipped by a pre-request script";
-        } else if (r.response) {
-          status = r.response.status;
-          ok = r.response.status < 400 && testsFailed === 0;
-        } else {
-          error = r.error ?? "No response";
+    for (let iter = 0; iter < iterations && !stop; iter++) {
+      const row = opts.data?.length ? opts.data[iter % opts.data.length] : {};
+      scopes = { ...scopes, iterationData: { ...row } };
+      update({ iteration: iter });
+      let i = 0;
+      let steps = 0;
+      while (i < order.length) {
+        // pm.execution.setNextRequest can loop; stop a runaway run.
+        if (++steps > order.length * 20) {
+          results.push({
+            id: `stop#${results.length}`,
+            name: "Run stopped",
+            method: "",
+            iteration: iter,
+            ok: false,
+            timeMs: 0,
+            testsPassed: 0,
+            testsFailed: 0,
+            error: "Stopped after too many setNextRequest jumps — check for a loop.",
+          });
+          stop = true;
+          break;
         }
-        if (r.scriptErrors.length) {
-          ok = false;
-          error = error ?? r.scriptErrors[0];
-        }
-        const nr = r.execution.nextRequest;
-        if (nr === null) next = flat.length; // setNextRequest(null) ends the run
-        else if (nr !== undefined) {
-          const k = flat.findIndex((f) => f.name === nr || f.id === nr);
-          if (k >= 0) next = k;
-          else {
-            next = flat.length;
-            error = `setNextRequest: no request named "${nr}" — run stopped`;
+        const item = order[i];
+        let next = i + 1;
+        let status: number | undefined;
+        let ok = false;
+        let error: string | undefined;
+        let tests: TestResult[] = [];
+        const t0 = performance.now();
+        try {
+          const r = await executeWithScripts(item.request, {
+            col,
+            itemId: item.id,
+            name: item.name,
+            scopes: { ...scopes, local: {} },
+            info: {
+              requestName: item.name,
+              requestId: item.id,
+              iteration: iter,
+              iterationCount: iterations,
+              environmentName: env?.name,
+              collectionName: col.name,
+            },
+            historyRequest: item.request,
+          });
+          scopes = { ...r.scopes, local: {} };
+          tests = r.tests;
+          const failedTests = r.tests.filter((t) => !t.passed).length;
+          if (r.skipped) {
+            ok = true;
+            error = "Skipped by a pre-request script";
+          } else if (r.response) {
+            status = r.response.status;
+            ok = r.response.status < 400 && failedTests === 0;
+          } else {
+            error = r.error ?? "No response";
           }
+          if (r.scriptErrors.length) {
+            ok = false;
+            error = error ?? r.scriptErrors[0];
+          }
+          const nr = r.execution.nextRequest;
+          if (nr === null) next = order.length; // setNextRequest(null) ends this iteration
+          else if (nr !== undefined) {
+            const k = order.findIndex((f) => f.name === nr || f.id === nr);
+            if (k >= 0) next = k;
+            else {
+              next = order.length;
+              error = `setNextRequest: no request named "${nr}" in this run — iteration stopped`;
+            }
+          }
+        } catch (e) {
+          error = String(e);
+          ok = false;
         }
-      } catch (e) {
-        error = String(e);
-        ok = false;
+        results.push({
+          id: `${item.id}#${results.length}`,
+          name: item.name,
+          method: item.request.method,
+          url: item.request.url,
+          iteration: iter,
+          status,
+          ok,
+          timeMs: performance.now() - t0,
+          testsPassed: tests.filter((t) => t.passed && !t.skipped).length,
+          testsFailed: tests.filter((t) => !t.passed).length,
+          tests,
+          error,
+        });
+        // Bail if this run was stopped, closed or superseded.
+        if (!live()) return;
+        const cur = get().runnerState;
+        if (!cur) return;
+        update({ done: results.length, total: Math.max(cur.total, results.length), results: [...results] });
+        if (opts.stopOnFailure && !ok) {
+          stop = true;
+          break;
+        }
+        i = next;
+        const more = i < order.length || iter + 1 < iterations;
+        if (opts.delayMs > 0 && more) {
+          await new Promise((r) => setTimeout(r, Math.min(opts.delayMs, 600_000)));
+          if (!live()) return;
+        }
       }
-      results.push({
-        id: `${item.id}#${results.length}`,
-        name: item.name,
-        method: item.request.method,
-        status,
-        ok,
-        timeMs: performance.now() - t0,
-        testsPassed,
-        testsFailed,
-        error,
-      });
-      // Bail if this run was superseded (closed, or a newer run started).
-      if (runToken !== myToken) return;
-      const cur = get().runnerState;
-      if (!cur) return;
-      set({
-        runnerState: { ...cur, done: results.length, total: Math.max(cur.total, results.length), results: [...results] },
-      });
-      i = next;
     }
-    if (runToken !== myToken) return;
-    const cur = get().runnerState;
-    if (cur) set({ runnerState: { ...cur, running: false } });
+    if (!live()) return;
+    if (opts.keepVariables) {
+      try {
+        await get().persistScopes(initial, { ...scopes, local: {}, iterationData: {} }, col.id);
+      } catch {
+        /* the run's results still stand */
+      }
+    }
+    update({ running: false, phase: "done", finishedAt: Date.now(), stopped: stop });
     get().refreshHistory();
   },
 
@@ -1150,6 +1389,12 @@ export const useStore = create<State>((set, get) => {
     const wasActive = id === get().activeTabId;
     const idx = committed.findIndex((t) => t.id === id);
     const remaining = committed.filter((t) => t.id !== id);
+    const closing = committed[idx];
+    if (closing) {
+      closedTabs.push({ ...closing, loading: false });
+      if (closedTabs.length > 10) closedTabs.shift();
+      set({ closedTabCount: closedTabs.length, closeArmedTabId: null });
+    }
     if (remaining.length === 0) {
       const tab = freshTab();
       set({ tabs: [tab], activeTabId: tab.id, ...flatFromTab(tab) });
@@ -1162,6 +1407,56 @@ export const useStore = create<State>((set, get) => {
     } else {
       set({ tabs: remaining });
     }
+    persistTabs();
+  },
+  requestCloseTab: (id) => {
+    const st = get();
+    const tab = id === st.activeTabId ? snapshotActive() : st.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    if (tabIsDirty(tab.name, tab.request, tab.baseline) && st.closeArmedTabId !== id) {
+      set({ closeArmedTabId: id });
+      if (closeArmTimer) clearTimeout(closeArmTimer);
+      closeArmTimer = setTimeout(() => {
+        if (get().closeArmedTabId === id) set({ closeArmedTabId: null });
+      }, 3000);
+      return;
+    }
+    get().closeTab(id);
+  },
+  duplicateTab: (id) => {
+    const committed = commitActive();
+    const idx = committed.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    const src = committed[idx];
+    const name = src.name.trim() ? `${src.name.trim()} copy` : "";
+    const request = structuredClone(src.request);
+    // A copy is a new, unsaved request: not linked to the saved/collection item.
+    const tab: Tab = { ...freshTab(), name, request, requestMode: src.requestMode, baseline: { name, request } };
+    const tabs = [...committed.slice(0, idx + 1), tab, ...committed.slice(idx + 1)];
+    set({ tabs, activeTabId: tab.id, ...flatFromTab(tab) });
+    persistTabs();
+  },
+  closeOtherTabs: (keepId) => {
+    const committed = commitActive();
+    const keep = committed.filter((t) => t.id === keepId || tabIsDirty(t.name, t.request, t.baseline));
+    const closing = committed.filter((t) => !keep.includes(t));
+    for (const t of closing) {
+      bumpToken(t.id);
+      closedTabs.push({ ...t, loading: false });
+      if (closedTabs.length > 10) closedTabs.shift();
+    }
+    const kept = keep.length ? keep : [freshTab()];
+    const active = kept.find((t) => t.id === keepId) ?? kept.find((t) => t.id === get().activeTabId) ?? kept[0];
+    set({ tabs: kept, activeTabId: active.id, ...flatFromTab(active), closedTabCount: closedTabs.length, closeArmedTabId: null });
+    persistTabs();
+    return keep.filter((t) => t.id !== keepId).length;
+  },
+  reopenClosedTab: () => {
+    const tab = closedTabs.pop();
+    if (!tab) return;
+    const committed = commitActive();
+    const reopened: Tab = committed.some((t) => t.id === tab.id) ? { ...tab, id: crypto.randomUUID() } : tab;
+    set({ tabs: [...committed, reopened], activeTabId: reopened.id, ...flatFromTab(reopened), closedTabCount: closedTabs.length });
     persistTabs();
   },
   updateTab: (tabId, partial) => {
@@ -1267,14 +1562,26 @@ export const useStore = create<State>((set, get) => {
                     collectionName: cs.collectionName,
                   }
                 : null;
+            const name = typeof d.name === "string" ? d.name : "";
+            // Unsaved changes survive a restart: the stored baseline (if any)
+            // stays the comparison point; otherwise the tab starts clean.
+            const b = d.baseline;
+            const baseline =
+              b && typeof b === "object" && b.request && typeof b.request === "object"
+                ? {
+                    name: typeof b.name === "string" ? b.name : "",
+                    request: normalizeUrlParams({ ...defaultRequest(), ...b.request, mode }),
+                  }
+                : { name, request: req };
             return {
               ...freshTab(),
               id: typeof d.id === "string" ? d.id : crypto.randomUUID(),
-              name: typeof d.name === "string" ? d.name : "",
+              name,
               request: req,
               activeId: d.activeId ?? null,
               requestMode: mode,
               collectionSource,
+              baseline,
             };
           });
           const activeTabId = tabs.some((t) => t.id === data.activeTabId)
@@ -1363,7 +1670,12 @@ export const useStore = create<State>((set, get) => {
     const saved = await api.saveRequest(item);
     // "Save as new" forks the request into the Saved list; it is now linked to
     // that saved item (activeId), no longer to any origin collection item.
-    set({ activeId: saved.id, requestName: saved.name, collectionSource: null });
+    set({
+      activeId: saved.id,
+      requestName: saved.name,
+      collectionSource: null,
+      baseline: { name: saved.name, request },
+    });
     persistSoon();
     await get().refreshSaved();
   },
@@ -1380,52 +1692,29 @@ export const useStore = create<State>((set, get) => {
   },
 
   loadSaved: (item) => {
-    dropOwnedRealtime();
-    bumpToken(get().activeTabId);
-    set({
-      ...flatFromTab(freshTab()),
-      request: prepareLoaded(item.request),
-      requestMode: modeOf(item.request),
-      activeId: item.id,
-      requestName: item.name,
-    });
-    persistTabs();
+    const request = prepareLoaded(item.request);
+    openLoaded(
+      { name: item.name, request, requestMode: modeOf(item.request), activeId: item.id },
+      (t) => t.activeId === item.id,
+    );
   },
 
   loadHistory: (entry) => {
-    dropOwnedRealtime();
-    bumpToken(get().activeTabId);
-    set({
-      ...flatFromTab(freshTab()),
-      request: prepareLoaded(entry.request),
-      requestMode: modeOf(entry.request),
-    });
-    persistTabs();
+    const request = prepareLoaded(entry.request);
+    openLoaded({ name: "", request, requestMode: modeOf(entry.request) });
   },
 
   loadRequest: (req, name = "") => {
-    dropOwnedRealtime();
-    bumpToken(get().activeTabId);
-    set({
-      ...flatFromTab(freshTab()),
-      request: prepareLoaded(req),
-      requestMode: modeOf(req),
-      requestName: name,
-    });
-    persistTabs();
+    const request = prepareLoaded(req);
+    openLoaded({ name, request, requestMode: modeOf(req) });
   },
 
   loadCollectionRequest: (source, req) => {
-    dropOwnedRealtime();
-    bumpToken(get().activeTabId);
-    set({
-      ...flatFromTab(freshTab()),
-      request: prepareLoaded(req),
-      requestMode: modeOf(req),
-      requestName: source.itemName,
-      collectionSource: source,
-    });
-    persistTabs();
+    const request = prepareLoaded(req);
+    openLoaded(
+      { name: source.itemName, request, requestMode: modeOf(req), collectionSource: source },
+      (t) => t.collectionSource?.itemId === source.itemId,
+    );
   },
 
   updateCollectionRequest: async () => {
@@ -1451,7 +1740,7 @@ export const useStore = create<State>((set, get) => {
     if (!found) throw new Error("The request is no longer in that collection.");
     await get().upsertCollection({ ...col, items });
     // Keep the in-memory source label in sync with the possibly-renamed item.
-    set({ collectionSource: { ...collectionSource, itemName: newName } });
+    set({ collectionSource: { ...collectionSource, itemName: newName }, baseline: { name: newName, request } });
     persistSoon();
   },
 
@@ -1488,6 +1777,71 @@ export const useStore = create<State>((set, get) => {
       children: [],
     };
     await get().upsertCollection({ ...col, items: [...col.items, item] });
+  },
+
+  moveCollectionItem: async (fromCollectionId, itemId, toCollectionId, parentId, beforeId) => {
+    const cols = get().collections;
+    const src = cols.find((c) => c.id === fromCollectionId);
+    const dst = cols.find((c) => c.id === toCollectionId);
+    if (!src || !dst || itemId === parentId || itemId === beforeId) return false;
+    let moving: CollectionItem | null = null;
+    const detach = (items: CollectionItem[]): CollectionItem[] =>
+      items
+        .filter((it) => {
+          if (it.id === itemId) {
+            moving = it;
+            return false;
+          }
+          return true;
+        })
+        .map((it) => (it.children?.length ? { ...it, children: detach(it.children) } : it));
+    const srcItems = detach(src.items);
+    const item = moving as CollectionItem | null;
+    if (!item) return false;
+    // A folder can't go inside itself.
+    const contains = (list: CollectionItem[], id: string): boolean =>
+      list.some((x) => x.id === id || (x.children?.length ? contains(x.children, id) : false));
+    if (parentId && contains(item.children ?? [], parentId)) return false;
+    const place = (list: CollectionItem[]) => {
+      const out = list.slice();
+      const at = beforeId ? out.findIndex((x) => x.id === beforeId) : -1;
+      out.splice(at >= 0 ? at : out.length, 0, item);
+      return out;
+    };
+    let placed = false;
+    const insert = (items: CollectionItem[]): CollectionItem[] => {
+      if (parentId === null) {
+        placed = true;
+        return place(items);
+      }
+      return items.map((it) => {
+        if (it.id === parentId && it.kind === "folder") {
+          placed = true;
+          return { ...it, children: place(it.children ?? []) };
+        }
+        return it.children?.length ? { ...it, children: insert(it.children) } : it;
+      });
+    };
+    if (fromCollectionId === toCollectionId) {
+      const items = insert(srcItems);
+      if (!placed) return false;
+      await get().upsertCollection({ ...src, items });
+    } else {
+      const items = insert(dst.items);
+      if (!placed) return false;
+      await get().upsertCollection({ ...dst, items });
+      await get().upsertCollection({ ...src, items: srcItems });
+      // Tabs editing a moved request follow it to its new collection.
+      const relink = (cs: CollectionSource | null): CollectionSource | null =>
+        cs && cs.collectionId === fromCollectionId && (cs.itemId === itemId || contains(item.children ?? [], cs.itemId))
+          ? { ...cs, collectionId: toCollectionId, collectionName: dst.name }
+          : cs;
+      set({
+        collectionSource: relink(get().collectionSource),
+        tabs: get().tabs.map((t) => ({ ...t, collectionSource: relink(t.collectionSource) })),
+      });
+    }
+    return true;
   },
 
   duplicateCollection: async (collectionId) => {
@@ -1537,6 +1891,7 @@ export const useStore = create<State>((set, get) => {
       requestName: clean,
       activeId: null,
       collectionSource: { collectionId, itemId: item.id, itemName: clean, collectionName: col.name },
+      baseline: { name: clean, request: get().request },
     });
     persistTabs();
   },
@@ -1664,6 +2019,34 @@ export const useStore = create<State>((set, get) => {
     let environments = 0;
     let globals = 0;
     for (const text of jsonTexts) {
+      // HAR and Insomnia exports are recognised by shape; anything else is
+      // read as Postman (collection, environment, globals or data dump).
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        continue; // skip invalid files
+      }
+      if (looksLikeHar(data)) {
+        const { collection, requestCount } = parseHar(text);
+        await api.saveCollection(collection);
+        collections++;
+        requests += requestCount;
+        continue;
+      }
+      if (looksLikeInsomnia(data)) {
+        const ins = parseInsomnia(text);
+        for (const c of ins.collections) {
+          await api.saveCollection(c);
+          collections++;
+        }
+        for (const e of ins.environments) {
+          await api.saveEnv(e);
+          environments++;
+        }
+        requests += ins.requestCount;
+        continue;
+      }
       let parsed;
       try {
         parsed = parsePostman(text);
@@ -1693,7 +2076,7 @@ export const useStore = create<State>((set, get) => {
     await Promise.all([get().refreshCollections(), get().refreshEnvs()]);
     if (collections === 0 && environments === 0 && globals === 0) {
       throw new Error(
-        "No Postman collections, environments or globals found. Make sure the file is a Postman v2.0/v2.1 export.",
+        "Nothing to import. Pulse reads Postman (v2.0/v2.1 collections, environments, globals, data dumps), Insomnia v4 exports and HAR files.",
       );
     }
     return { collections, requests, environments, globals };

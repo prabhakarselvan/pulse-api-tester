@@ -185,6 +185,7 @@ export function BodyEditor() {
             <CodeEditor
               value={body.raw}
               variables={varIndex}
+              searchable
               onChange={(v) => setBody({ raw: v })}
               lang={body.mode as BodyLang}
               placeholder={RAW_PLACEHOLDER[body.mode] ?? "Raw body…"}
@@ -252,6 +253,7 @@ export function BodyEditor() {
                 <CodeEditor
                   value={body.raw}
                   variables={varIndex}
+              searchable
                   onChange={(v) => setBody({ raw: v })}
                   lang="javascript"
                   placeholder={"query {\n  viewer { login }\n}"}
@@ -266,6 +268,7 @@ export function BodyEditor() {
                 <CodeEditor
                   value={body.graphqlVariables}
                   variables={varIndex}
+              searchable
                   onChange={(v) => setBody({ graphqlVariables: v })}
                   lang="json"
                   placeholder={"{}"}
@@ -338,6 +341,7 @@ function SoapEditor({
           <CodeEditor
             value={body.soapEnvelope}
             variables={varIndex}
+              searchable
             onChange={(v) => setBody({ soapEnvelope: v })}
             lang="xml"
             placeholder={emptyEnvelope(body.soapVersion)}

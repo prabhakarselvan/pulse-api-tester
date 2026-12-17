@@ -3,18 +3,20 @@ import { AlertTriangle, Check, ClipboardPaste, Code2, FilePlus, Radio, Save, Sen
 import { kvMap, useStore, type BuilderTab } from "../store";
 import { paramsFromUrl, syncPathVariables, urlFromParams } from "../lib/urlParams";
 import type { Auth, CollectionItem, KeyValue, SavedEnvironment } from "../lib/types";
-import { methodColor } from "../lib/format";
+import { methodColor, type BodyLang } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
 import { oauth2Token } from "../lib/api";
 import { inheritedAuthSource } from "../lib/authResolve";
 import { DYNAMIC_VARS, undefinedVars } from "../lib/vars";
 import { VarAutocomplete } from "./VarAutocomplete";
 import { BodyEditor } from "./BodyEditor";
+import { CodeEditor } from "./CodeEditor";
 import { ScriptsTab } from "./ScriptsTab";
 import { AutoHeaders } from "./AutoHeaders";
 import { HeaderPresets } from "./HeaderPresets";
 import { DocsEditor } from "./Docs";
 import {
+  BodyPortal,
   Button,
   KeyValueEditor,
   Panel,
@@ -1257,6 +1259,7 @@ function CopyAsControl() {
   const request = useStore((s) => s.request);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [viewer, setViewer] = useState<string | null>(null);
 
   const copy = async (id: string, gen: (r: typeof request) => string) => {
     try {
@@ -1271,13 +1274,13 @@ function CopyAsControl() {
 
   return (
     <div className="relative">
-      <Button variant="subtle" onClick={() => setOpen((o) => !o)} title="Copy as code">
+      <Button variant="subtle" onClick={() => setOpen((o) => !o)} title="Code snippet (copy as cURL, Python, Go…)">
         <Code2 size={15} />
       </Button>
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 z-50 mt-1 w-52 rounded-lg border border-slate-200 bg-white p-1 shadow-xl dark:border-white/10 dark:bg-[#141925]">
+          <div className="absolute right-0 z-50 mt-1 max-h-[70vh] w-56 overflow-auto rounded-lg border border-slate-200 bg-white p-1 shadow-xl dark:border-white/10 dark:bg-[#141925]">
             <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               Copy as
             </div>
@@ -1291,10 +1294,80 @@ function CopyAsControl() {
                 {copied === g.id && <Check size={13} className="text-emerald-500" />}
               </button>
             ))}
+            <div className="my-1 border-t border-slate-100 dark:border-white/[0.06]" />
+            <button
+              onClick={() => {
+                setViewer(GENERATORS[0].id);
+                setOpen(false);
+              }}
+              className="no-drag w-full rounded-md px-3 py-1.5 text-left text-xs text-indigo-500 transition hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+            >
+              Show code…
+            </button>
           </div>
         </>
       )}
+      {viewer && <CodeSnippetModal initial={viewer} onClose={() => setViewer(null)} />}
     </div>
+  );
+}
+
+const SNIPPET_LANG: Record<string, BodyLang> = { fetch: "javascript", axios: "javascript" };
+
+/** Postman's code-snippet view: pick a language, read the code, copy it. */
+function CodeSnippetModal({ initial, onClose }: { initial: string; onClose: () => void }) {
+  const request = useStore((s) => s.request);
+  const [id, setId] = useState(initial);
+  const [copied, setCopied] = useState(false);
+  const gen = GENERATORS.find((g) => g.id === id) ?? GENERATORS[0];
+  const code = useMemo(() => gen.gen(request), [gen, request]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <BodyPortal>
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm" onClick={onClose}>
+        <Panel className="flex h-[32rem] w-[48rem] max-w-[94vw] flex-col gap-3 p-4 shadow-2xl">
+          <div onClick={(e) => e.stopPropagation()} className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">Code snippet</span>
+              <select
+                value={id}
+                onChange={(e) => setId(e.target.value)}
+                aria-label="Language"
+                className="ml-2 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-[#141922] dark:text-slate-200"
+              >
+                {GENERATORS.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.label}
+                  </option>
+                ))}
+              </select>
+              <span className="ml-auto text-[11px] text-slate-400">{"{{variables}}"} stay as written</span>
+              <Button
+                variant="primary"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(code);
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1200);
+                  } catch {
+                    /* clipboard unavailable */
+                  }
+                }}
+              >
+                {copied ? <Check size={13} /> : null} {copied ? "Copied" : "Copy"}
+              </Button>
+            </div>
+            <Panel className="min-h-0 flex-1 overflow-hidden">
+              <CodeEditor readOnly searchable value={code} lang={SNIPPET_LANG[id] ?? "text"} />
+            </Panel>
+          </div>
+        </Panel>
+      </div>
+    </BodyPortal>
   );
 }
 

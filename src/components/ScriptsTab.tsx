@@ -41,6 +41,7 @@ export function ScriptsTab() {
             onChange={setValue}
             lang="javascript"
             scriptApi
+            searchable
             variables={varIndex}
             onView={(v) => (viewRef.current = v)}
             placeholder={

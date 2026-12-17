@@ -228,7 +228,12 @@ export function toPython(req: HttpRequest): string {
   if (Object.keys(headers).length) args.push("headers=headers");
   if (body) args.push("data=data");
   lines.push("");
-  lines.push(`res = requests.${req.method.toLowerCase()}(${args.join(", ")})`);
+  // requests has helpers for the standard verbs; anything else goes through request().
+  lines.push(
+    STD_METHODS.includes(req.method.toUpperCase())
+      ? `res = requests.${req.method.toLowerCase()}(${args.join(", ")})`
+      : `res = requests.request(${JSON.stringify(req.method.toUpperCase())}, ${args.join(", ")})`,
+  );
   lines.push("print(res.status_code, res.text)");
   return lines.join("\n");
 }
@@ -238,7 +243,9 @@ export function toRust(req: HttpRequest): string {
     "// requires: reqwest = { version = \"0.12\", features = [\"json\"] }, tokio",
     "let client = reqwest::Client::new();",
     `let res = client`,
-    `    .request(reqwest::Method::${req.method.toUpperCase()}, ${JSON.stringify(fullUrl(req))})`,
+    STD_METHODS.includes(req.method.toUpperCase())
+      ? `    .request(reqwest::Method::${req.method.toUpperCase()}, ${JSON.stringify(fullUrl(req))})`
+      : `    .request(reqwest::Method::from_bytes(b${JSON.stringify(req.method.toUpperCase())}).unwrap(), ${JSON.stringify(fullUrl(req))})`,
   ];
   for (const h of effectiveHeaders(req)) lines.push(`    .header(${JSON.stringify(h.key)}, ${JSON.stringify(h.value)})`);
   const body = ["multipart", "binary"].includes(req.body.mode) ? "" : bodyText(req);
@@ -249,10 +256,237 @@ export function toRust(req: HttpRequest): string {
   return lines.join("\n");
 }
 
+const STD_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+const plainBody = (req: HttpRequest) => (["multipart", "binary"].includes(req.body.mode) ? "" : bodyText(req));
+const contentTypeOf = (req: HttpRequest) => effectiveHeaders(req).find((h) => h.key.toLowerCase() === "content-type")?.value;
+const NOTE_PARTS = (req: HttpRequest, c: string) =>
+  req.body.mode === "multipart" || req.body.mode === "binary"
+    ? `${c} Note: this ${req.body.mode === "multipart" ? "form-data" : "file"} body isn't included; see the cURL snippet.\n`
+    : "";
+/** Single-quoted literal for PHP and Ruby (only \\ and \' are escapes). */
+const sqPhp = (v: string) => `'${v.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+/** Single-quoted PowerShell literal ('' escapes a quote). */
+const sqPs = (v: string) => `'${v.replace(/'/g, "''")}'`;
+/** Swift string literal. */
+const swiftStr = (v: string) =>
+  `"${v.replace(/[\\"\n\r\t]|[\u0000-\u001f]/g, (c) =>
+    c === "\\" ? "\\\\" : c === '"' ? '\\"' : c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t" : `\\u{${c.charCodeAt(0).toString(16)}}`,
+  )}"`;
+
+export function toHttpie(req: HttpRequest): string {
+  const parts = ["http"];
+  const b = req.body;
+  if (b.mode === "form" || b.mode === "multipart") parts.push(b.mode === "multipart" ? "--multipart" : "--form");
+  parts.push(req.method.toUpperCase(), sq(fullUrl(req)));
+  for (const h of effectiveHeaders(req)) {
+    if (b.mode === "multipart" && h.key.toLowerCase() === "content-type") continue;
+    parts.push(sq(`${h.key}:${h.value}`));
+  }
+  if (b.mode === "form") for (const f of b.form.filter((f) => f.enabled && f.key)) parts.push(sq(`${f.key}=${f.value}`));
+  else if (b.mode === "multipart") {
+    for (const f of b.multipart.filter((f) => f.enabled && f.key)) parts.push(sq(f.kind === "file" ? `${f.key}@${f.value}` : `${f.key}=${f.value}`));
+  } else if (b.mode === "binary" && b.binaryPath) parts.push(`< ${sq(b.binaryPath)}`);
+  else {
+    const body = plainBody(req);
+    if (body) parts.push(`--raw ${sq(body)}`);
+  }
+  return parts.join(" \\\n  ");
+}
+
+export function toWget(req: HttpRequest): string {
+  const parts = ["wget --quiet", `--method=${req.method.toUpperCase()}`];
+  for (const h of effectiveHeaders(req)) parts.push(`--header=${sq(`${h.key}: ${h.value}`)}`);
+  if (req.body.mode === "binary" && req.body.binaryPath) parts.push(`--body-file=${sq(req.body.binaryPath)}`);
+  else {
+    const body = plainBody(req);
+    if (body) parts.push(`--body-data=${sq(body)}`);
+  }
+  parts.push("--output-document=-", sq(fullUrl(req)));
+  return NOTE_PARTS(req, "#") + parts.join(" \\\n  ");
+}
+
+export function toPowerShell(req: HttpRequest): string {
+  const lines: string[] = [];
+  const headers = effectiveHeaders(req);
+  if (headers.length) {
+    lines.push("$headers = @{");
+    for (const h of headers) lines.push(`  ${sqPs(h.key)} = ${sqPs(h.value)}`);
+    lines.push("}");
+  }
+  const body = plainBody(req);
+  if (body) lines.push("$body = @'", body, "'@");
+  const method = STD_METHODS.includes(req.method.toUpperCase()) ? `-Method ${sqPs(req.method.toUpperCase())}` : `-CustomMethod ${sqPs(req.method.toUpperCase())}`;
+  const args = [`-Uri ${sqPs(fullUrl(req))}`, method];
+  if (headers.length) args.push("-Headers $headers");
+  if (body) args.push("-Body $body");
+  if (req.body.mode === "binary" && req.body.binaryPath) args.push(`-InFile ${sqPs(req.body.binaryPath)}`);
+  lines.push(`$response = Invoke-RestMethod ${args.join(" ")}`, "$response | ConvertTo-Json -Depth 10");
+  return NOTE_PARTS(req, "#") + lines.join("\n");
+}
+
+export function toAxios(req: HttpRequest): string {
+  const headers = Object.fromEntries(effectiveHeaders(req).map((h) => [h.key, h.value]));
+  const cfg: string[] = [`  method: ${JSON.stringify(req.method.toLowerCase())},`, `  url: ${JSON.stringify(fullUrl(req))},`];
+  if (Object.keys(headers).length) cfg.push(`  headers: ${JSON.stringify(headers, null, 2).replace(/\n/g, "\n  ")},`);
+  const body = plainBody(req);
+  if (body) cfg.push(`  data: ${JSON.stringify(body)},`);
+  return (
+    NOTE_PARTS(req, "//") +
+    ['const axios = require("axios");', "", "const res = await axios.request({", ...cfg, "});", "console.log(res.status, res.data);"].join("\n")
+  );
+}
+
+export function toGo(req: HttpRequest): string {
+  const body = plainBody(req);
+  const lines = [
+    "package main",
+    "",
+    "import (",
+    '\t"fmt"',
+    '\t"io"',
+    '\t"net/http"',
+    ...(body ? ['\t"strings"'] : []),
+    ")",
+    "",
+    "func main() {",
+    body ? `\tbody := strings.NewReader(${JSON.stringify(body)})` : "\tvar body io.Reader",
+    `\treq, err := http.NewRequest(${JSON.stringify(req.method.toUpperCase())}, ${JSON.stringify(fullUrl(req))}, body)`,
+    "\tif err != nil {",
+    "\t\tpanic(err)",
+    "\t}",
+  ];
+  for (const h of effectiveHeaders(req)) lines.push(`\treq.Header.Set(${JSON.stringify(h.key)}, ${JSON.stringify(h.value)})`);
+  lines.push(
+    "\tres, err := http.DefaultClient.Do(req)",
+    "\tif err != nil {",
+    "\t\tpanic(err)",
+    "\t}",
+    "\tdefer res.Body.Close()",
+    "\tdata, _ := io.ReadAll(res.Body)",
+    "\tfmt.Println(res.StatusCode, string(data))",
+    "}",
+  );
+  return NOTE_PARTS(req, "//") + lines.join("\n");
+}
+
+/** Headers java.net.http won't let you set. */
+const JAVA_RESTRICTED = new Set(["connection", "content-length", "expect", "host", "upgrade"]);
+
+export function toJava(req: HttpRequest): string {
+  const body = plainBody(req);
+  const lines = [
+    "import java.net.URI;",
+    "import java.net.http.HttpClient;",
+    "import java.net.http.HttpRequest;",
+    "import java.net.http.HttpResponse;",
+    "",
+    "HttpClient client = HttpClient.newHttpClient();",
+    "HttpRequest request = HttpRequest.newBuilder()",
+    `    .uri(URI.create(${JSON.stringify(fullUrl(req))}))`,
+  ];
+  for (const h of effectiveHeaders(req)) {
+    if (!JAVA_RESTRICTED.has(h.key.toLowerCase())) lines.push(`    .header(${JSON.stringify(h.key)}, ${JSON.stringify(h.value)})`);
+  }
+  lines.push(
+    `    .method(${JSON.stringify(req.method.toUpperCase())}, ${body ? `HttpRequest.BodyPublishers.ofString(${JSON.stringify(body)})` : "HttpRequest.BodyPublishers.noBody()"})`,
+    "    .build();",
+    "HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());",
+    'System.out.println(response.statusCode() + " " + response.body());',
+  );
+  return NOTE_PARTS(req, "//") + lines.join("\n");
+}
+
+export function toCSharp(req: HttpRequest): string {
+  const body = plainBody(req);
+  const ct = contentTypeOf(req);
+  const lines = [
+    "using var client = new HttpClient();",
+    `var request = new HttpRequestMessage(new HttpMethod(${JSON.stringify(req.method.toUpperCase())}), ${JSON.stringify(fullUrl(req))});`,
+  ];
+  for (const h of effectiveHeaders(req)) {
+    if (h.key.toLowerCase() === "content-type") continue; // set on the content below
+    lines.push(`request.Headers.TryAddWithoutValidation(${JSON.stringify(h.key)}, ${JSON.stringify(h.value)});`);
+  }
+  if (body) {
+    lines.push(`request.Content = new StringContent(${JSON.stringify(body)});`);
+    if (ct) lines.push(`request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(${JSON.stringify(ct)});`);
+  }
+  lines.push(
+    "var response = await client.SendAsync(request);",
+    'Console.WriteLine($"{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");',
+  );
+  return NOTE_PARTS(req, "//") + lines.join("\n");
+}
+
+export function toPhp(req: HttpRequest): string {
+  const body = plainBody(req);
+  const lines = [
+    "<?php",
+    "$curl = curl_init();",
+    "curl_setopt_array($curl, [",
+    `  CURLOPT_URL => ${sqPhp(fullUrl(req))},`,
+    "  CURLOPT_RETURNTRANSFER => true,",
+    `  CURLOPT_CUSTOMREQUEST => ${sqPhp(req.method.toUpperCase())},`,
+  ];
+  if (body) lines.push(`  CURLOPT_POSTFIELDS => ${sqPhp(body)},`);
+  const headers = effectiveHeaders(req);
+  if (headers.length) {
+    lines.push("  CURLOPT_HTTPHEADER => [");
+    for (const h of headers) lines.push(`    ${sqPhp(`${h.key}: ${h.value}`)},`);
+    lines.push("  ],");
+  }
+  lines.push("]);", "$response = curl_exec($curl);", 'echo curl_getinfo($curl, CURLINFO_HTTP_CODE) . " " . $response;', "curl_close($curl);");
+  return lines.join("\n").replace("<?php\n", "<?php\n" + NOTE_PARTS(req, "//"));
+}
+
+export function toRuby(req: HttpRequest): string {
+  const body = plainBody(req);
+  const lines = [
+    'require "net/http"',
+    'require "uri"',
+    "",
+    `uri = URI(${sqPhp(fullUrl(req))})`,
+    "http = Net::HTTP.new(uri.host, uri.port)",
+    'http.use_ssl = uri.scheme == "https"',
+    `request = Net::HTTPGenericRequest.new(${sqPhp(req.method.toUpperCase())}, ${body ? "true" : "false"}, true, uri.request_uri)`,
+  ];
+  for (const h of effectiveHeaders(req)) lines.push(`request[${sqPhp(h.key)}] = ${sqPhp(h.value)}`);
+  if (body) lines.push(`request.body = ${sqPhp(body)}`);
+  lines.push("response = http.request(request)", "puts response.code, response.body");
+  return NOTE_PARTS(req, "#") + lines.join("\n");
+}
+
+export function toSwift(req: HttpRequest): string {
+  const body = plainBody(req);
+  const lines = [
+    "import Foundation",
+    "",
+    `var request = URLRequest(url: URL(string: ${swiftStr(fullUrl(req))})!)`,
+    `request.httpMethod = ${swiftStr(req.method.toUpperCase())}`,
+  ];
+  for (const h of effectiveHeaders(req)) lines.push(`request.setValue(${swiftStr(h.value)}, forHTTPHeaderField: ${swiftStr(h.key)})`);
+  if (body) lines.push(`request.httpBody = ${swiftStr(body)}.data(using: .utf8)`);
+  lines.push(
+    "let (data, response) = try await URLSession.shared.data(for: request)",
+    "print((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))",
+  );
+  return NOTE_PARTS(req, "//") + lines.join("\n");
+}
+
 export const GENERATORS: { id: string; label: string; gen: (r: HttpRequest) => string }[] = [
   { id: "curl", label: "cURL", gen: toCurl },
+  { id: "httpie", label: "HTTPie", gen: toHttpie },
+  { id: "wget", label: "wget", gen: toWget },
+  { id: "powershell", label: "PowerShell", gen: toPowerShell },
   { id: "fetch", label: "JavaScript (fetch)", gen: toFetch },
+  { id: "axios", label: "Node.js (axios)", gen: toAxios },
   { id: "python", label: "Python (requests)", gen: toPython },
+  { id: "go", label: "Go (net/http)", gen: toGo },
+  { id: "java", label: "Java (HttpClient)", gen: toJava },
+  { id: "csharp", label: "C# (HttpClient)", gen: toCSharp },
+  { id: "php", label: "PHP (cURL)", gen: toPhp },
+  { id: "ruby", label: "Ruby (Net::HTTP)", gen: toRuby },
+  { id: "swift", label: "Swift (URLSession)", gen: toSwift },
   { id: "rust", label: "Rust (reqwest)", gen: toRust },
 ];
 

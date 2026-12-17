@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   Folder,
   FolderPlus,
   Pencil,
@@ -12,9 +13,10 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { useStore, type ImportSummary } from "../store";
-import { readTextFile, fetchText } from "../lib/api";
+import { readTextFile, fetchText, writeFile } from "../lib/api";
+import { backupToPostman, collectionToPostman, fileStem } from "../lib/postmanExport";
 import type { Auth, Collection, CollectionItem, KeyValue } from "../lib/types";
 import { methodColor } from "../lib/format";
 import { defaultAuth } from "../lib/samples";
@@ -38,6 +40,55 @@ import {
   type MenuItem,
   type SegOption,
 } from "./ui";
+
+// --- Drag and drop in the tree ------------------------------------------------
+// The item being dragged (module state: dataTransfer can't be read on dragover).
+let dragging: { colId: string; itemId: string } | null = null;
+
+function findTreeItem(items: CollectionItem[], id: string): CollectionItem | undefined {
+  for (const it of items) {
+    if (it.id === id) return it;
+    const hit = it.children?.length ? findTreeItem(it.children, id) : undefined;
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** Can the dragged item land on `targetId`? Not on itself or inside itself. */
+function dropAllowed(targetId: string | null): boolean {
+  if (!dragging || dragging.itemId === targetId) return false;
+  if (!targetId) return true;
+  const col = useStore.getState().collections.find((c) => c.id === dragging!.colId);
+  const item = col ? findTreeItem(col.items, dragging.itemId) : undefined;
+  return !(item?.children?.length && findTreeItem(item.children, targetId));
+}
+
+/** Expanded collections/folders, remembered while the app runs (the panel
+ *  unmounts when you switch sidebar tabs). */
+const expandedIds = new Set<string>();
+function useExpanded(id: string): [boolean, (v: boolean | ((o: boolean) => boolean)) => void] {
+  const [open, setOpenState] = useState(() => expandedIds.has(id));
+  const setOpen = (v: boolean | ((o: boolean) => boolean)) =>
+    setOpenState((o) => {
+      const next = typeof v === "function" ? v(o) : v;
+      if (next) expandedIds.add(id);
+      else expandedIds.delete(id);
+      return next;
+    });
+  return [open, setOpen];
+}
+
+/** Ask where to save, write the file, and describe the outcome. */
+async function exportToFile(defaultName: string, contents: string): Promise<{ text: string; ok: boolean } | null> {
+  const path = await saveDialog({ defaultPath: defaultName, filters: [{ name: "JSON", extensions: ["json"] }] });
+  if (!path) return null;
+  try {
+    await writeFile(path, contents);
+    return { text: `Exported to ${path.split(/[\\/]/).pop()}. Secret values are included in the file.`, ok: true };
+  } catch (e) {
+    return { text: `Export failed: ${e instanceof Error ? e.message : String(e)}`, ok: false };
+  }
+}
 
 /** Settings a collection or folder can carry. */
 interface ContainerSettings {
@@ -173,6 +224,7 @@ function SettingsModal({
                     onChange={(v) => set(scriptTab === "pre" ? { preRequestScript: v } : { postResponseScript: v })}
                     lang="javascript"
                     scriptApi
+                    searchable
                     variables={varIndex}
                     onView={(v) => (scriptView.current = v)}
                     placeholder={
@@ -245,6 +297,17 @@ export function CollectionsPanel() {
   const query = useStore((s) => s.sidebarQuery).trim().toLowerCase();
   const [importOpen, setImportOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [exportNote, setExportNote] = useState<{ text: string; ok: boolean } | null>(null);
+  const exportAll = async () => {
+    const st = useStore.getState();
+    const day = new Date().toISOString().slice(0, 10);
+    const res = await exportToFile(
+      `Pulse backup ${day}.json`,
+      backupToPostman(st.collections, st.envs, st.globals),
+    );
+    if (res) setExportNote(res);
+    if (res) setTimeout(() => setExportNote(null), 4000);
+  };
   const [error, setError] = useState<string | null>(null);
 
   const shown = query
@@ -286,8 +349,20 @@ export function CollectionsPanel() {
           <IconButton onClick={() => setImportOpen(true)} title="Import from Postman">
             <Upload size={15} />
           </IconButton>
+          <IconButton
+            onClick={() => void exportAll()}
+            title="Export everything (collections, environments, globals) as one backup file"
+            aria-label="Export all"
+          >
+            <Download size={15} />
+          </IconButton>
         </div>
       </div>
+      {exportNote && (
+        <div role="status" className={cx("px-3 pb-1 text-[11px]", exportNote.ok ? "text-emerald-500" : "text-rose-500")}>
+          {exportNote.text}
+        </div>
+      )}
 
       {error && (
         <div className="mx-3 mb-1 rounded bg-rose-500/10 px-2 py-1 text-[11px] text-rose-500">
@@ -349,9 +424,11 @@ function CollectionRow({
   onStartRenaming?: () => void;
   onStopRenaming?: () => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useExpanded(collection.id);
   const isOpen = forceOpen || open;
   const [adding, setAdding] = useState(false);
+  const [colDropOver, setColDropOver] = useState(false);
+  const moveItem = useStore((s) => s.moveCollectionItem);
   const removeCollection = useStore((s) => s.removeCollection);
   const addToCollection = useStore((s) => s.addToCollection);
   const runCollection = useStore((s) => s.runCollection);
@@ -381,6 +458,12 @@ function CollectionRow({
     { label: "Settings…", icon: <Settings2 size={13} />, onSelect: () => setSettingsOpen(true) },
     { label: "Rename", icon: <Pencil size={13} />, onSelect: () => onStartRenaming?.() },
     { label: "Duplicate", icon: <Copy size={13} />, onSelect: () => void duplicateCollection(collection.id) },
+    {
+      label: "Export (Postman v2.1)…",
+      icon: <Download size={13} />,
+      onSelect: () =>
+        void exportToFile(`${fileStem(collection.name)}.postman_collection.json`, collectionToPostman(collection)),
+    },
     {
       label: "Delete collection",
       icon: <Trash2 size={13} />,
@@ -431,7 +514,24 @@ function CollectionRow({
 
   return (
     <div ref={rowRef} className="border-b border-slate-100 dark:border-white/[0.04]">
-      <div className="group flex items-center">
+      <div
+        className={cx("group flex items-center", colDropOver && "bg-indigo-500/10 ring-1 ring-inset ring-indigo-400")}
+        onDragOver={(e) => {
+          if (!dropAllowed(null)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          if (!colDropOver) setColDropOver(true);
+        }}
+        onDragLeave={() => setColDropOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setColDropOver(false);
+          const d = dragging;
+          dragging = null;
+          if (!d) return;
+          void moveItem(d.colId, d.itemId, collection.id, null, null).then((ok) => ok && setOpen(true));
+        }}
+      >
         {isRenaming ? (
           <div className="flex min-w-0 flex-1 items-center gap-1.5 px-2 py-2">
             <Folder size={14} className="shrink-0 text-indigo-400" />
@@ -468,7 +568,7 @@ function CollectionRow({
           <>
             <IconButton
               onClick={() => runCollection(collection.id)}
-              title="Run collection (chained)"
+              title="Run collection…"
               className="opacity-0 group-hover:opacity-100"
             >
               <Play size={13} />
@@ -502,6 +602,7 @@ function CollectionRow({
               <ItemRow
                 key={it.id}
                 item={it}
+                parentId={null}
                 depth={1}
                 forceOpen={forceOpen}
                 collectionId={collection.id}
@@ -521,14 +622,19 @@ function ItemRow({
   forceOpen,
   collectionId,
   collectionName,
+  parentId,
 }: {
   item: CollectionItem;
   depth: number;
   forceOpen?: boolean;
   collectionId: string;
   collectionName: string;
+  /** The folder this row sits in (null at the top level). */
+  parentId: string | null;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useExpanded(item.id);
+  const moveItem = useStore((s) => s.moveCollectionItem);
+  const [dropOver, setDropOver] = useState(false);
   const isOpen = forceOpen || open;
   const loadCollectionRequest = useStore((s) => s.loadCollectionRequest);
   const renameItem = useStore((s) => s.renameCollectionItem);
@@ -537,6 +643,7 @@ function ItemRow({
   const updateItem = useStore((s) => s.updateCollectionItem);
   const addFolder = useStore((s) => s.addFolder);
   const saveToCollection = useStore((s) => s.saveToCollection);
+  const runCollection = useStore((s) => s.runCollection);
   const { renamingId, setRenamingId } = useContext(RenameContext);
   const pad = { paddingLeft: `${depth * 14 + 12}px` };
 
@@ -595,6 +702,7 @@ function ItemRow({
     ...(isFolder
       ? [
           { label: "Add current request here", icon: <Plus size={13} />, onSelect: () => void addCurrentRequest() },
+          { label: "Run folder", icon: <Play size={13} />, onSelect: () => void runCollection(collectionId, item.id) },
           { label: "New folder", icon: <FolderPlus size={13} />, onSelect: () => void newSubfolder() },
           { label: "Settings…", icon: <Settings2 size={13} />, onSelect: () => setSettingsOpen(true) },
         ]
@@ -609,6 +717,46 @@ function ItemRow({
       onSelect: () => void deleteItem(collectionId, item.id),
     },
   ];
+
+  // Drag to reorder: drop on a folder to move inside it, on a request to
+  // place before it.
+  const dnd = {
+    draggable: true,
+    onDragStart: (e: React.DragEvent) => {
+      dragging = { colId: collectionId, itemId: item.id };
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", item.name);
+      e.stopPropagation();
+    },
+    onDragEnd: () => {
+      dragging = null;
+      setDropOver(false);
+    },
+    onDragOver: (e: React.DragEvent) => {
+      if (!dropAllowed(item.id)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      if (!dropOver) setDropOver(true);
+    },
+    onDragLeave: () => setDropOver(false),
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setDropOver(false);
+      const d = dragging;
+      dragging = null;
+      if (!d) return;
+      void moveItem(d.colId, d.itemId, collectionId, isFolder ? item.id : parentId, isFolder ? null : item.id).then((ok) => {
+        if (ok && isFolder) setOpen(true);
+      });
+    },
+  };
+  const dropClass = dropOver
+    ? isFolder
+      ? "bg-indigo-500/10 ring-1 ring-inset ring-indigo-400"
+      : "shadow-[inset_0_2px_0_0_rgb(99,102,241)]"
+    : "";
 
   const RowActions = (
     <>
@@ -658,7 +806,7 @@ function ItemRow({
   if (isFolder) {
     return (
       <div>
-        <div className="group flex items-center">
+        <div className={cx("group flex items-center", dropClass)} {...dnd}>
           <button
             onClick={() => setOpen((o) => !o)}
             onDoubleClick={() => setRenaming(true)}
@@ -694,6 +842,7 @@ function ItemRow({
             <ItemRow
               key={child.id}
               item={child}
+              parentId={item.id}
               depth={depth + 1}
               forceOpen={forceOpen}
               collectionId={collectionId}
@@ -707,7 +856,7 @@ function ItemRow({
   const exampleCount = item.examples?.length ?? 0;
   return (
     <div>
-      <div className="group flex items-center">
+      <div className={cx("group flex items-center", dropClass)} {...dnd}>
         <button
           onClick={() =>
             item.request &&
@@ -744,7 +893,7 @@ function ItemRow({
   );
 }
 
-function ImportModal({ onClose }: { onClose: () => void }) {
+export function ImportModal({ onClose }: { onClose: () => void }) {
   const importPostman = useStore((s) => s.importPostman);
   const importOpenApi = useStore((s) => s.importOpenApi);
   const [source, setSource] = useState<"postman" | "openapi">("postman");
@@ -782,7 +931,7 @@ function ImportModal({ onClose }: { onClose: () => void }) {
     try {
       const filters =
         source === "postman"
-          ? [{ name: "Postman JSON", extensions: ["json"] }]
+          ? [{ name: "Postman, Insomnia or HAR", extensions: ["json", "har"] }]
           : [{ name: "OpenAPI / Swagger", extensions: ["json", "yaml", "yml"] }];
       const sel = await open({ multiple: true, filters });
       if (!sel) return;
@@ -851,7 +1000,7 @@ function ImportModal({ onClose }: { onClose: () => void }) {
             <>
               <Segmented
                 options={[
-                  { value: "postman", label: "Postman" },
+                  { value: "postman", label: "Postman / Insomnia / HAR" },
                   { value: "openapi", label: "OpenAPI / Swagger" },
                 ]}
                 value={source}
@@ -884,7 +1033,7 @@ function ImportModal({ onClose }: { onClose: () => void }) {
 
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {isPostman
-                  ? "Select your exported Postman collection / environment file(s) — v2.0 or v2.1. You can pick multiple."
+                  ? "Pick exported files — Postman collections, environments, globals or a full backup (v2.0/v2.1), Insomnia v4 exports, or a HAR from your browser's network tab. You can pick several."
                   : "Load an OpenAPI 3.x or Swagger 2.0 spec (JSON or YAML) — by URL above, a file, or pasted below."}
               </p>
               <Button variant="subtle" onClick={chooseFiles} disabled={busy} className="w-full">

@@ -8,6 +8,7 @@ import { RealtimePanel } from "./components/RealtimePanel";
 import { RunnerModal } from "./components/RunnerModal";
 import { TabBar } from "./components/TabBar";
 import { ConsolePanel } from "./components/ConsolePanel";
+import { CommandPalette } from "./components/CommandPalette";
 import { cx } from "./components/ui";
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -74,6 +75,11 @@ export default function App() {
         return;
       }
       const k = e.key.toLowerCase();
+      if (k === "t" && e.shiftKey) {
+        e.preventDefault();
+        s.reopenClosedTab();
+        return;
+      }
       if (k === "t") {
         e.preventDefault();
         s.newTab();
@@ -81,7 +87,8 @@ export default function App() {
       }
       if (k === "w") {
         e.preventDefault();
-        s.closeTab(s.activeTabId);
+        // A tab with unsaved changes asks for a second ⌘W.
+        s.requestCloseTab(s.activeTabId);
         return;
       }
       if (e.key >= "1" && e.key <= "9") {
@@ -181,6 +188,7 @@ export default function App() {
         </div>
       </div>
       <RunnerModal />
+      <CommandPalette />
     </div>
   );
 }

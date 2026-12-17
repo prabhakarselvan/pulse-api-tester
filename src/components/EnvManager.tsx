@@ -121,7 +121,7 @@ function MenuItem({
   );
 }
 
-function EnvManagerModal({ onClose }: { onClose: () => void }) {
+export function EnvManagerModal({ onClose }: { onClose: () => void }) {
   const envs = useStore((s) => s.envs);
   const removeEnv = useStore((s) => s.removeEnv);
   const refreshEnvs = useStore((s) => s.refreshEnvs);

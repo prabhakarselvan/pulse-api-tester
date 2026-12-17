@@ -8,12 +8,14 @@ const MOD =
 const SHORTCUTS: [string, string][] = [
   ["Send request", `${MOD} ↵`],
   ["Save request", `${MOD} S`],
-  ["Find in response", `${MOD} F`],
+  ["Find (and replace, in editors)", `${MOD} F`],
   ["New tab", `${MOD} T`],
   ["Close tab", `${MOD} W`],
+  ["Reopen closed tab", `${MOD} ⇧ T`],
   ["Switch to tab 1–9", `${MOD} 1–9`],
   ["Console", `${MOD} ${MOD === "⌘" ? "⌥" : "Alt"} C`],
   ["Variable autocomplete", "type {{"],
+  ["Command palette (search everything)", `${MOD} K`],
   ["This help", `${MOD} /`],
 ];
 
@@ -31,8 +33,13 @@ export function ShortcutsHelp() {
         setOpen(false);
       }
     };
+    const openIt = () => setOpen(true);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("pulse:open-shortcuts", openIt);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pulse:open-shortcuts", openIt);
+    };
   }, []);
 
   return (

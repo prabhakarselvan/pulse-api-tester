@@ -70,3 +70,18 @@ export function parseCsv(text: string, opts: CsvOptions = {}): unknown[] {
   const header = Array.isArray(opts.columns) ? opts.columns : rows.shift() ?? [];
   return rows.map((r) => Object.fromEntries(header.map((h, idx) => [h, r[idx] ?? ""])));
 }
+
+/** CSV (header row = variable names) or a JSON array of objects. */
+export function parseDataFile(name: string, text: string): Record<string, string>[] {
+  const trimmed = text.trim();
+  if (/\.json$/i.test(name) || trimmed.startsWith("[")) {
+    const arr = JSON.parse(trimmed);
+    if (!Array.isArray(arr)) throw new Error("A JSON data file must be an array of objects, one per iteration.");
+    return arr.map((row) =>
+      Object.fromEntries(
+        Object.entries(row && typeof row === "object" ? row : {}).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]),
+      ),
+    );
+  }
+  return parseCsv(text, { columns: true, skip_empty_lines: true }) as Record<string, string>[];
+}

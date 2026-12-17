@@ -254,11 +254,10 @@ function mapRequest(pReq: any): HttpRequest {
   return req;
 }
 
+/** Collection variables use `disabled` (not `enabled`); keep secret types and notes. */
 function mapVariables(list: any): KeyValue[] {
   if (!Array.isArray(list)) return [];
-  return list
-    .filter((v: any) => v && v.key)
-    .map((v: any) => ({ enabled: v.disabled !== true, key: String(v.key), value: String(v.value ?? "") }));
+  return mapVarValues(list.map((v: any) => (v && typeof v === "object" ? { ...v, enabled: v.disabled !== true && v.enabled !== false } : v)));
 }
 
 /** Join a Postman event's script lines (prerequest / test). */

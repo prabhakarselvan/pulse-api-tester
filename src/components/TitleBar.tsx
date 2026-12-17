@@ -5,6 +5,7 @@ import { EnvControl, QuickLook } from "./EnvManager";
 import { CookieControl } from "./CookieManager";
 import { ShortcutsHelp } from "./ShortcutsHelp";
 import { ConsoleToggle } from "./ConsolePanel";
+import { PaletteButton } from "./CommandPalette";
 import { titleBarLeftInset } from "../lib/platform";
 
 export function TitleBar() {
@@ -30,6 +31,7 @@ export function TitleBar() {
       <span className="text-xs text-slate-400 dark:text-slate-500">API Tester</span>
 
       <div className="no-drag ml-auto flex items-center gap-2">
+        <PaletteButton />
         <EnvControl />
         <QuickLook />
         <CookieControl />
