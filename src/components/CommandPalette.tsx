@@ -107,6 +107,7 @@ export function CommandPalette() {
       { id: "a:import", group: "Actions", label: "Import (Postman, OpenAPI, cURL)…", run: () => setModal("import") },
       { id: "a:envs", group: "Actions", label: "Environments & globals…", run: () => setModal("envs") },
       { id: "a:keys", group: "Actions", label: "Keyboard shortcuts", keys: `${MOD}/`, run: fire(PALETTE_EVENTS.openShortcuts) },
+      { id: "a:settings", group: "Actions", label: "Settings (certificates, proxy, limits)…", run: fire("pulse:open-settings") },
     ];
     for (const s of st.saved) {
       out.push({

@@ -60,6 +60,29 @@ pub async fn probe_request(
     net::execute(effective).await
 }
 
+/// One performance-test request, reduced to what the stats need (the body is
+/// dropped here so a load test doesn't push every response through IPC).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfResult {
+    /// 0 when the request failed before a response arrived.
+    pub status: u16,
+    /// Total time measured by the network layer (no IPC overhead).
+    pub ms: f64,
+    pub bytes: u64,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn perf_request(request: HttpRequest, variables: Option<HashMap<String, String>>) -> PerfResult {
+    let effective = substitute_request(&request, &variables.unwrap_or_default());
+    let started = std::time::Instant::now();
+    match net::execute(effective).await {
+        Ok(r) => PerfResult { status: r.status, ms: r.timings.total_ms, bytes: r.body_size_bytes, error: None },
+        Err(e) => PerfResult { status: 0, ms: started.elapsed().as_secs_f64() * 1000.0, bytes: 0, error: Some(e) },
+    }
+}
+
 /// Result of an OAuth 2.0 token request.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -611,6 +634,59 @@ pub fn open_external(url: String) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Couldn't open the link: {e}"))
+}
+
+/// App-wide network settings (certificates, proxy, response size limit).
+#[tauri::command]
+pub fn get_net_settings() -> net::settings::NetSettings {
+    net::settings::get()
+}
+
+#[tauri::command]
+pub fn set_net_settings(state: State<'_, Db>, settings: net::settings::NetSettings) -> Result<(), String> {
+    // Reject unusable certificates now, not on the next request.
+    if !settings.ca_pem.trim().is_empty()
+        && !net::tls::pem_blocks(&settings.ca_pem).iter().any(|(l, _)| l == "CERTIFICATE" || l == "TRUSTED CERTIFICATE")
+    {
+        return Err("The CA certificates field has no PEM certificate (-----BEGIN CERTIFICATE-----).".into());
+    }
+    for c in &settings.client_certs {
+        if c.host.trim().is_empty() {
+            return Err("Each client certificate needs a host (e.g. api.example.com or *.example.com).".into());
+        }
+    }
+    if settings.proxy_mode == "custom" && !settings.proxy_url.trim().is_empty() {
+        url::Url::parse(settings.proxy_url.trim()).map_err(|e| format!("The proxy URL isn't valid: {e}"))?;
+    }
+    let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::set_setting(&conn, "net_settings", Some(&json)).map_err(|e| e.to_string())?;
+    net::settings::set(settings);
+    Ok(())
+}
+
+/// What "Use the system proxy" would use right now (for the Settings screen).
+#[tauri::command]
+pub fn detect_system_proxy() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for scheme in ["https", "http"] {
+        if let Some((url, bypass)) = net::settings::system_proxy(scheme) {
+            out.insert(scheme.to_string(), url);
+            if !bypass.is_empty() {
+                out.insert("bypass".to_string(), bypass);
+            }
+        }
+    }
+    out
+}
+
+/// Load saved network settings at startup.
+pub(crate) fn load_net_settings(conn: &rusqlite::Connection) {
+    if let Ok(Some(json)) = store::get_setting(conn, "net_settings") {
+        if let Ok(s) = serde_json::from_str::<net::settings::NetSettings>(&json) {
+            net::settings::set(s);
+        }
+    }
 }
 
 /// UI preferences live under their own `ui:` namespace so the frontend can't

@@ -125,6 +125,52 @@ export const removeCookiesForUrl = (url: string, name?: string) =>
 export const cookiesEnabled = () => invoke<boolean>("cookies_enabled");
 /** Open an http(s)/mailto link in the default browser / mail app. */
 export const openExternal = (url: string) => invoke<void>("open_external", { url });
+export interface HostCert {
+  host: string;
+  certPem: string;
+  keyPem: string;
+}
+/** App-wide network settings (Settings dialog). */
+export interface NetSettings {
+  caPem: string;
+  clientCerts: HostCert[];
+  /** "" (none) | "system" | "custom" */
+  proxyMode: string;
+  proxyUrl: string;
+  proxyBypass: string;
+  /** null = default (100 MB); 0 = no limit. */
+  maxResponseMb: number | null;
+}
+export const getNetSettings = () => invoke<NetSettings>("get_net_settings");
+export const setNetSettings = (settings: NetSettings) => invoke<void>("set_net_settings", { settings });
+/** The proxy "Use the system proxy" resolves to: { https?, http?, bypass? }. */
+export const detectSystemProxy = () => invoke<Record<string, string>>("detect_system_proxy");
+export interface MockHit {
+  at: number;
+  method: string;
+  path: string;
+  status: number;
+  example: string;
+}
+export interface MockStatus {
+  running: boolean;
+  port: number;
+  routes: number;
+  hits: MockHit[];
+}
+/** Start the local mock server (127.0.0.1 only); returns its base URL. */
+export const mockStart = (port: number, routes: import("./mockRoutes").MockRoute[]) => invoke<string>("mock_start", { port, routes });
+export const mockStop = () => invoke<void>("mock_stop");
+export const mockStatus = () => invoke<MockStatus>("mock_status");
+/** One load-test request: status, network-measured time and size; no body. */
+export interface PerfResult {
+  status: number;
+  ms: number;
+  bytes: number;
+  error: string | null;
+}
+export const perfRequest = (request: HttpRequest, variables?: Record<string, string>) =>
+  invoke<PerfResult>("perf_request", { request, variables: variables ?? null });
 /** Small UI preferences kept in the app database (namespaced on the backend). */
 export const getUiPref = (key: string) => invoke<string | null>("get_ui_pref", { key });
 export const setUiPref = (key: string, value: string | null) => invoke<void>("set_ui_pref", { key, value });

@@ -15,6 +15,12 @@ pub struct DnsResult {
     pub addresses: Vec<IpAddr>,
 }
 
+/// No local lookup: the request goes through a proxy, which resolves the
+/// host itself (a corporate network may not resolve outside names at all).
+pub fn via_proxy() -> DnsResult {
+    DnsResult { info: DnsInfo::default(), addresses: vec![] }
+}
+
 /// Resolve `host` to one or more IP addresses, capturing resolver detail.
 ///
 /// If `host` is already an IP literal, resolution is skipped.

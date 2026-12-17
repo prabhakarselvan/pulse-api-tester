@@ -97,19 +97,26 @@ pub async fn connect_stream(url: &Url, is_tls: bool, req: &HttpRequest) -> anyho
     // The configured timeout bounds the connect phase (the stream itself is long-lived).
     let timeout = Duration::from_millis(req.timeout_ms.max(1));
 
-    // --- DNS ---
-    let mut dns_result = dns::resolve(&host).await.context("DNS resolution failed")?;
+    let scheme_name = if is_tls { "https" } else { "http" };
+    let proxy_owned = crate::net::settings::effective_proxy(&req.proxy_url, scheme_name, &host, port);
+    let proxy = proxy_owned.as_str();
+
+    // --- DNS (skipped through a proxy: the proxy resolves the host) ---
+    let mut dns_result = if proxy.is_empty() {
+        dns::resolve(&host).await.context("DNS resolution failed")?
+    } else {
+        dns::via_proxy()
+    };
     let dns_ms = if dns_result.info.was_ip_literal {
         0.0
     } else {
         dns_result.info.lookup_ms
     };
-    if dns_result.addresses.is_empty() {
+    if proxy.is_empty() && dns_result.addresses.is_empty() {
         bail!("no IP addresses found for host {host}");
     }
 
     // --- TCP (direct or via proxy CONNECT) ---
-    let proxy = req.proxy_url.trim();
     let tcp_start = Instant::now();
     let (tcp, used_label) = if proxy.is_empty() {
         let (tcp, used_ip) = client::connect_any(&dns_result.addresses, port, timeout).await?;
@@ -130,14 +137,16 @@ pub async fn connect_stream(url: &Url, is_tls: bool, req: &HttpRequest) -> anyho
         let tls_start = Instant::now();
         // This connection speaks HTTP/1.1 (the WebSocket Upgrade / SSE request
         // is written by hand), so never let ALPN pick h2.
-        let handshake = tls::handshake(
-            tcp,
-            &host,
-            req.verify_tls,
-            &req.client_cert_pem,
-            &req.client_key_pem,
-            true,
-        );
+        let host_cert = if req.client_cert_pem.trim().is_empty() {
+            crate::net::settings::client_cert_for(&host, port)
+        } else {
+            None
+        };
+        let (cert_pem, key_pem) = match &host_cert {
+            Some(c) => (c.cert_pem.clone(), c.key_pem.clone()),
+            None => (req.client_cert_pem.clone(), req.client_key_pem.clone()),
+        };
+        let handshake = tls::handshake(tcp, &host, req.verify_tls, &cert_pem, &key_pem, true);
         let (tls_stream, tls_info, _is_h2) = tokio::time::timeout(timeout, handshake)
             .await
             .map_err(|_| anyhow!("TLS handshake timed out"))?

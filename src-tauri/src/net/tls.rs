@@ -38,6 +38,13 @@ fn make_config(verify: bool, client_auth: Option<ClientAuth>, http1_only: bool) 
         for cert in native.certs {
             let _ = roots.add(cert);
         }
+        // Extra CAs from Settings → Certificates.
+        let extra = crate::net::settings::get().ca_pem;
+        for (label, der) in pem_blocks(&extra) {
+            if label == "CERTIFICATE" || label == "TRUSTED CERTIFICATE" {
+                let _ = roots.add(CertificateDer::from(der));
+            }
+        }
         ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("default TLS versions are valid")

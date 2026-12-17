@@ -5,6 +5,7 @@ pub mod model;
 pub mod net;
 mod store;
 mod visualizer;
+mod mock;
 
 use std::sync::Mutex;
 use store::Db;
@@ -28,6 +29,7 @@ pub fn run() {
             std::fs::create_dir_all(&dir).expect("creating app data directory");
             let db_path = dir.join("pulse.db");
             let conn = store::open(&db_path).expect("opening pulse database");
+            commands::load_net_settings(&conn);
             app.manage(Db(Mutex::new(conn)));
             Ok(())
         })
@@ -40,6 +42,13 @@ pub fn run() {
             commands::delete_cookie,
             commands::cookies_for_url,
             commands::get_ui_pref,
+            commands::get_net_settings,
+            commands::set_net_settings,
+            commands::detect_system_proxy,
+            commands::perf_request,
+            mock::mock_start,
+            mock::mock_stop,
+            mock::mock_status,
             commands::open_external,
             commands::oauth2_browser_authorize,
             commands::set_ui_pref,

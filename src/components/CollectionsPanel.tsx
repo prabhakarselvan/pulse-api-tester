@@ -6,9 +6,11 @@ import {
   Download,
   Folder,
   FolderPlus,
+  Gauge,
   Pencil,
   Play,
   Plus,
+  Radio,
   Settings2,
   Trash2,
   Upload,
@@ -25,6 +27,8 @@ import { CodeEditor } from "./CodeEditor";
 import { insertSnippet, SnippetMenu } from "./Snippets";
 import { DocsEditor } from "./Docs";
 import { ExampleList } from "./Examples";
+import { MockServerModal } from "./MockServer";
+import { PerfTestModal } from "./PerfTest";
 import { useVarIndex } from "./useVarIndex";
 import type { EditorView } from "@codemirror/view";
 import {
@@ -428,6 +432,8 @@ function CollectionRow({
   const isOpen = forceOpen || open;
   const [adding, setAdding] = useState(false);
   const [colDropOver, setColDropOver] = useState(false);
+  const [mockOpen, setMockOpen] = useState(false);
+  const [perfOpen, setPerfOpen] = useState(false);
   const moveItem = useStore((s) => s.moveCollectionItem);
   const removeCollection = useStore((s) => s.removeCollection);
   const addToCollection = useStore((s) => s.addToCollection);
@@ -458,6 +464,8 @@ function CollectionRow({
     { label: "Settings…", icon: <Settings2 size={13} />, onSelect: () => setSettingsOpen(true) },
     { label: "Rename", icon: <Pencil size={13} />, onSelect: () => onStartRenaming?.() },
     { label: "Duplicate", icon: <Copy size={13} />, onSelect: () => void duplicateCollection(collection.id) },
+    { label: "Mock server…", icon: <Radio size={13} />, onSelect: () => setMockOpen(true) },
+    { label: "Performance test…", icon: <Gauge size={13} />, onSelect: () => setPerfOpen(true) },
     {
       label: "Export (Postman v2.1)…",
       icon: <Download size={13} />,
@@ -584,6 +592,8 @@ function CollectionRow({
           </>
         )}
       </div>
+      {mockOpen && <MockServerModal collectionId={collection.id} onClose={() => setMockOpen(false)} />}
+      {perfOpen && <PerfTestModal collectionId={collection.id} onClose={() => setPerfOpen(false)} />}
       {settingsOpen && (
         <SettingsModal
           kind="collection"

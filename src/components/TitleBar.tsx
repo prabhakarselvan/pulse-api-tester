@@ -6,6 +6,7 @@ import { CookieControl } from "./CookieManager";
 import { ShortcutsHelp } from "./ShortcutsHelp";
 import { ConsoleToggle } from "./ConsolePanel";
 import { PaletteButton } from "./CommandPalette";
+import { SettingsButton } from "./SettingsModal";
 import { titleBarLeftInset } from "../lib/platform";
 
 export function TitleBar() {
@@ -37,6 +38,7 @@ export function TitleBar() {
         <CookieControl />
         <ConsoleToggle />
         <ShortcutsHelp />
+        <SettingsButton />
         <IconButton
           onClick={toggleLayout}
           title={layout === "horizontal" ? "Move response to the bottom" : "Move response to the right"}

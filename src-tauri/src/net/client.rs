@@ -264,15 +264,26 @@ async fn perform_single(
         .port_or_known_default()
         .ok_or_else(|| anyhow!("cannot determine port"))?;
     let timeout = Duration::from_millis(req.timeout_ms.max(1));
-    let proxy = req.proxy_url.trim().to_string();
+    // The request's own proxy, else Settings → Proxy (custom or system).
+    let proxy = crate::net::settings::effective_proxy(&req.proxy_url, &scheme, &host, port);
     let want_reuse = req.reuse_connection;
+    // Mutual TLS: the request's own certificate, else Settings → Certificates by host.
+    let host_cert = if req.client_cert_pem.trim().is_empty() {
+        crate::net::settings::client_cert_for(&host, port)
+    } else {
+        None
+    };
+    let (cert_pem, key_pem) = match &host_cert {
+        Some(c) => (c.cert_pem.as_str(), c.key_pem.as_str()),
+        None => (req.client_cert_pem.as_str(), req.client_key_pem.as_str()),
+    };
 
     let request_size_bytes = estimate_request_size(url, method, headers, body.len());
     let req_body = body.clone();
 
     // --- Fast path: reuse a live, pooled keep-alive connection -------------
     if want_reuse {
-        let key = pool_key(&scheme, &host, port, req);
+        let key = pool_key(&scheme, &host, port, req, &proxy, cert_pem);
         if let Some(mut pooled) = pool_take(&key).await {
             // Probe liveness first; only commit to the pooled socket if it is
             // ready (so a server-closed idle connection falls through to a
@@ -314,14 +325,18 @@ async fn perform_single(
         }
     }
 
-    // --- DNS ---------------------------------------------------------------
-    let mut dns_result = dns::resolve(&host).await.context("DNS resolution failed")?;
+    // --- DNS (skipped through a proxy: the proxy resolves the host) ---------
+    let mut dns_result = if proxy.is_empty() {
+        dns::resolve(&host).await.context("DNS resolution failed")?
+    } else {
+        dns::via_proxy()
+    };
     let dns_ms = if dns_result.info.was_ip_literal {
         0.0
     } else {
         dns_result.info.lookup_ms
     };
-    if dns_result.addresses.is_empty() {
+    if proxy.is_empty() && dns_result.addresses.is_empty() {
         bail!("no IP addresses found for host {host}");
     }
 
@@ -358,8 +373,8 @@ async fn perform_single(
             tapped,
             &host,
             req.verify_tls,
-            &req.client_cert_pem,
-            &req.client_key_pem,
+            cert_pem,
+            key_pem,
             req.http_version == "http1",
         )
         .await
@@ -431,7 +446,7 @@ async fn perform_single(
     // or HTTP/1.0 without an explicit keep-alive). Pooling a to-be-closed socket
     // would cause the next reused request to fail.
     if want_reuse && response_allows_reuse(&parts) {
-        let key = pool_key(&scheme, &host, port, req);
+        let key = pool_key(&scheme, &host, port, req, &proxy, cert_pem);
         pool_put(
             key,
             Pooled {
@@ -650,16 +665,12 @@ async fn pool_put(key: String, p: Pooled) {
 
 /// Pool key: same origin + verify flag + proxy + client-cert identity may share
 /// a connection; anything differing must not.
-fn pool_key(scheme: &str, host: &str, port: u16, req: &HttpRequest) -> String {
-    let cert_tag = if req.client_cert_pem.trim().is_empty() {
-        0
-    } else {
-        cheap_hash(&req.client_cert_pem)
-    };
+fn pool_key(scheme: &str, host: &str, port: u16, req: &HttpRequest, proxy: &str, cert_pem: &str) -> String {
+    let cert_tag = if cert_pem.trim().is_empty() { 0 } else { cheap_hash(cert_pem) };
     format!(
         "{scheme}://{host}:{port}|v={}|p={}|c={cert_tag}|h={}",
         req.verify_tls,
-        req.proxy_url.trim(),
+        proxy.trim(),
         if req.http_version == "http1" { "1" } else { "auto" }
     )
 }
@@ -831,7 +842,7 @@ async fn send_on_sender(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
     let dl_start = Instant::now();
-    let bytes = collect_body(body, expected_len).await?;
+    let bytes = collect_body(body, expected_len, crate::net::settings::max_response_bytes()).await?;
     let dl = ms(dl_start.elapsed());
     Ok((parts, bytes, ttfb, dl))
 }
@@ -962,13 +973,31 @@ fn response_allows_reuse(parts: &http::response::Parts) -> bool {
 async fn collect_body(
     mut body: hyper::body::Incoming,
     expected_len: Option<u64>,
+    limit: Option<usize>,
 ) -> anyhow::Result<Bytes> {
+    // A body bigger than Settings → Max response size is refused instead of
+    // being buffered (a huge download must not exhaust memory).
+    let too_big = |n: u64| {
+        anyhow!(
+            "The response ({:.1} MB) is larger than the {} MB limit — raise it in Settings → Responses if you need it.",
+            n as f64 / (1024.0 * 1024.0),
+            limit.unwrap_or(0) / (1024 * 1024)
+        )
+    };
+    if let (Some(max), Some(declared)) = (limit, expected_len) {
+        if declared > max as u64 {
+            return Err(too_big(declared));
+        }
+    }
     let mut data: Vec<u8> = Vec::new();
     loop {
         match body.frame().await {
             Some(Ok(frame)) => {
                 if let Ok(chunk) = frame.into_data() {
                     data.extend_from_slice(&chunk);
+                    if limit.is_some_and(|max| data.len() > max) {
+                        return Err(too_big(data.len() as u64));
+                    }
                 }
             }
             Some(Err(e)) => {
@@ -1965,6 +1994,74 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxied_requests_let_the_proxy_resolve_the_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A CONNECT proxy that then answers the tunnelled request itself.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            *seen2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+            sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+        });
+        // `.invalid` never resolves locally (RFC 6761); only the proxy can reach it.
+        let mut req: HttpRequest = serde_json::from_str(r#"{"url":"http://pulse-proxy-test.invalid/x"}"#).unwrap();
+        req.proxy_url = proxy;
+        let res = execute(req).await.expect("proxied request");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, "ok");
+        assert_eq!(*seen.lock().unwrap(), "CONNECT pulse-proxy-test.invalid:80 HTTP/1.1");
+        assert!(res.network.dns.used_address.unwrap_or_default().ends_with("(proxy)"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_responses_are_refused_not_buffered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let chunk = vec![b'x'; 64 * 1024];
+                    if head.starts_with("GET /declared") {
+                        // Declares 3 MiB: refused before reading.
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3145728\r\nConnection: close\r\n\r\n").await;
+                        let _ = sock.write_all(&chunk).await;
+                    } else {
+                        // Chunked, 3 MiB in 64 KiB chunks: cut off while streaming.
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+                        for _ in 0..48 {
+                            if sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await.is_err() { return; }
+                            if sock.write_all(&chunk).await.is_err() { return; }
+                            if sock.write_all(b"\r\n").await.is_err() { return; }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let get = |path: &str| -> HttpRequest { serde_json::from_str(&format!(r#"{{"url":"{addr}{path}"}}"#)).unwrap() };
+        let _g = crate::net::settings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = crate::net::settings::get();
+        crate::net::settings::set(crate::net::settings::NetSettings { max_response_mb: Some(1), ..prev.clone() });
+        let declared = execute(get("/declared")).await.unwrap_err();
+        let streamed = execute(get("/chunked")).await.unwrap_err();
+        crate::net::settings::set(prev);
+        assert!(declared.contains("larger than the 1 MB limit"), "{declared}");
+        assert!(streamed.contains("larger than the 1 MB limit"), "{streamed}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
