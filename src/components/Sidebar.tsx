@@ -11,12 +11,14 @@ export function Sidebar() {
   const setSidebarTab = useStore((s) => s.setSidebarTab);
   const query = useStore((s) => s.sidebarQuery);
   const setQuery = useStore((s) => s.setSidebarQuery);
+  // Failing monitors show as a count on the tab, wherever the user is.
+  const failingMonitors = useStore((s) => s.monitors.filter((m) => s.monitorResults[m.id] && !s.monitorResults[m.id].ok).length);
 
   const tabs: SegOption<SidebarTab>[] = [
     { value: "history", label: "History" },
     { value: "saved", label: "Saved" },
     { value: "collections", label: "Collections" },
-    { value: "monitors", label: "Monitors" },
+    { value: "monitors", label: "Monitors", badge: failingMonitors || undefined },
   ];
 
   return (

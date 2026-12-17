@@ -196,11 +196,18 @@ export interface RunnerState {
   stopped?: boolean;
 }
 
-/** A monitored endpoint, polled while the app is open. */
+/** A monitored endpoint or collection, run on a schedule while the app is open. */
 export interface Monitor {
   id: string;
+  /** "url" (default): GET one endpoint; "collection": run a collection with its scripts and tests. */
+  kind?: "url" | "collection";
   url: string;
   intervalSec: number;
+  collectionId?: string;
+  /** Environment for collection runs: undefined = the active one, null = none. */
+  envId?: string | null;
+  /** Show a system notification when the monitor starts failing or recovers. */
+  notify?: boolean;
 }
 
 export interface MonitorResult {
@@ -211,6 +218,13 @@ export interface MonitorResult {
   checkedAt: number;
   error?: string;
   history: number[];
+  /** Collection runs: tests passed / failed, requests sent, and what failed. */
+  passed?: number;
+  failed?: number;
+  requests?: number;
+  failures?: string[];
+  /** Recent outcomes (newest last). */
+  runs?: { at: number; ok: boolean }[];
 }
 
 /** Where a loaded request came from, so Save can update it in place. */
@@ -425,6 +439,8 @@ interface State {
   monitors: Monitor[];
   monitorResults: Record<string, MonitorResult>;
   addMonitor: (url: string, intervalSec?: number) => void;
+  addCollectionMonitor: (collectionId: string, intervalSec: number, envId: string | null | undefined, notify: boolean) => void;
+  updateMonitor: (id: string, patch: Partial<Monitor>) => void;
   removeMonitor: (id: string) => void;
   checkMonitor: (id: string) => Promise<void>;
   tickMonitors: () => void;
@@ -767,6 +783,96 @@ export const useStore = create<State>((set, get) => {
     persistTabs();
   };
 
+  /** Run a collection for a monitor: every HTTP request in order, with its
+   *  scripts and tests; no History or Console entries; variables aren't saved. */
+  const runCollectionMonitor = async (m: Monitor) => {
+    const st = get();
+    const col = st.collections.find((c) => c.id === m.collectionId);
+    const prev = st.monitorResults[m.id];
+    const started = Date.now();
+    const finish = (r: Omit<MonitorResult, "checkedAt" | "history" | "runs">) => {
+      if (!get().monitors.some((x) => x.id === m.id)) return;
+      const ms = Date.now() - started;
+      const result: MonitorResult = {
+        ...r,
+        latencyMs: ms,
+        checkedAt: Date.now(),
+        history: [...(prev?.history ?? []), ms].slice(-30),
+        runs: [...(prev?.runs ?? []), { at: Date.now(), ok: r.ok }].slice(-30),
+      };
+      set((s) => ({ monitorResults: { ...s.monitorResults, [m.id]: result } }));
+      // Tell the user when it starts failing or recovers (not on every failed run).
+      if (m.notify && prev && prev.ok !== r.ok) {
+        const name = col?.name ?? "Monitor";
+        void api
+          .notify(r.ok ? `${name} is passing again` : `${name} is failing`, r.ok ? "All requests and tests passed." : (r.failures?.[0] ?? r.error ?? "A request failed."))
+          .catch(() => {});
+      }
+    };
+    if (!col) {
+      finish({ ok: false, latencyMs: 0, error: "The collection was deleted." });
+      return;
+    }
+    const env = m.envId === undefined ? st.envs.find((e) => e.id === st.activeEnvId) : m.envId ? st.envs.find((e) => e.id === m.envId) : undefined;
+    let scopes: SandboxScopes = {
+      globals: kvMap(st.globals),
+      collection: kvMap(col.variables),
+      environment: env ? kvMap(env.variables) : { ...st.scriptVars },
+      local: {},
+      iterationData: {},
+    };
+    const order = flattenRequests(col.items).filter((f) => !f.request.mode || f.request.mode === "http");
+    let passed = 0;
+    let failed = 0;
+    let requests = 0;
+    const failures: string[] = [];
+    let i = 0;
+    let steps = 0;
+    while (i < order.length) {
+      if (++steps > order.length * 20) {
+        failures.push("Stopped: too many setNextRequest jumps");
+        break;
+      }
+      const item = order[i];
+      let next = i + 1;
+      try {
+        const r = await executeWithScripts(item.request, {
+          col,
+          itemId: item.id,
+          name: item.name,
+          scopes: { ...scopes, local: {} },
+          info: { requestName: item.name, requestId: item.id, iteration: 0, iterationCount: 1, environmentName: env?.name, collectionName: col.name },
+          noHistory: true,
+          quiet: true,
+        });
+        scopes = { ...r.scopes, local: {} };
+        for (const t of r.tests) {
+          if (t.passed) passed++;
+          else {
+            failed++;
+            failures.push(`${item.name}: ${t.name}${t.error ? ` — ${t.error}` : ""}`);
+          }
+        }
+        if (!r.skipped) {
+          requests++;
+          if (!r.response) failures.push(`${item.name}: ${r.error ?? "no response"}`);
+          else if (r.response.status >= 400) failures.push(`${item.name}: HTTP ${r.response.status}`);
+        }
+        for (const e of r.scriptErrors) failures.push(`${item.name}: script error — ${e}`);
+        const nr = r.execution.nextRequest;
+        if (nr === null) next = order.length;
+        else if (nr !== undefined) {
+          const k = order.findIndex((f) => f.name === nr || f.id === nr);
+          next = k >= 0 ? k : order.length;
+        }
+      } catch (e) {
+        failures.push(`${item.name}: ${String(e)}`);
+      }
+      i = next;
+    }
+    finish({ ok: failures.length === 0, latencyMs: 0, passed, failed, requests, failures: failures.slice(0, 20) });
+  };
+
   // Dispatch a realtime stream event into the `rt` slice.
   const handleStreamEvent = (ev: StreamEvent) => {
     switch (ev.kind) {
@@ -951,6 +1057,10 @@ export const useStore = create<State>((set, get) => {
       scopes: SandboxScopes;
       info: SandboxInfo;
       historyRequest?: HttpRequest;
+      /** Don't add to History (monitors). */
+      noHistory?: boolean;
+      /** Don't write to the Console (monitors). */
+      quiet?: boolean;
     },
   ): Promise<ExecResult> => {
     let effective = structuredClone(request);
@@ -1037,7 +1147,7 @@ export const useStore = create<State>((set, get) => {
     for (const step of chain.pre) await runStep(step, "pre", null);
     if (execution.skip) {
       out.push({ kind: "log", level: "info", text: "Skipped by pm.execution.skipRequest()", source: opts.name });
-      addConsole(out);
+      if (!opts.quiet) addConsole(out);
       return { response: null, error: null, tests, logs, scriptErrors, scopes, execution, visualizer, skipped: true };
     }
 
@@ -1045,7 +1155,9 @@ export const useStore = create<State>((set, get) => {
     let error: string | null = null;
     const t0 = performance.now();
     try {
-      response = await api.sendRequest(effective, flattenScopes(scopes), opts.historyRequest ?? request);
+      response = opts.noHistory
+        ? await api.probeRequest(effective, flattenScopes(scopes))
+        : await api.sendRequest(effective, flattenScopes(scopes), opts.historyRequest ?? request);
       out.push({
         kind: "request",
         level: response.status >= 400 ? "warn" : "log",
@@ -1068,7 +1180,7 @@ export const useStore = create<State>((set, get) => {
       });
     }
     if (response) for (const step of chain.post) await runStep(step, "post", response);
-    addConsole(out);
+    if (!opts.quiet) addConsole(out);
     return { response, error, tests, logs, scriptErrors, scopes, execution, visualizer, skipped: false };
   };
 
@@ -1127,9 +1239,32 @@ export const useStore = create<State>((set, get) => {
     set({ monitors, monitorResults });
     persistMonitors(monitors);
   },
+  addCollectionMonitor: (collectionId, intervalSec, envId, notify) => {
+    const col = get().collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    const m: Monitor = { id: crypto.randomUUID(), kind: "collection", url: "", collectionId, intervalSec: Math.max(60, intervalSec), envId, notify };
+    const monitors = [...get().monitors, m];
+    set({ monitors });
+    persistMonitors(monitors);
+    void get().checkMonitor(m.id);
+  },
+  updateMonitor: (id, patch) => {
+    const monitors = get().monitors.map((m) => (m.id === id ? { ...m, ...patch } : m));
+    set({ monitors });
+    persistMonitors(monitors);
+  },
   checkMonitor: async (id) => {
     const m = get().monitors.find((x) => x.id === id);
     if (!m || monitorInFlight.has(id)) return;
+    if (m.kind === "collection") {
+      monitorInFlight.add(id);
+      try {
+        await runCollectionMonitor(m);
+      } finally {
+        monitorInFlight.delete(id);
+      }
+      return;
+    }
     monitorInFlight.add(id);
     const req: HttpRequest = { ...defaultRequest(), method: "GET", url: m.url };
     try {
@@ -1670,11 +1805,17 @@ export const useStore = create<State>((set, get) => {
                   typeof (m as Monitor).url === "string" &&
                   // Only http(s) — monitors auto-poll on launch, so a tampered
                   // store must not be able to point them at other schemes.
-                  /^https?:\/\//i.test((m as Monitor).url),
+                  ((m as Monitor).kind === "collection"
+                    ? typeof (m as Monitor).collectionId === "string"
+                    : /^https?:\/\//i.test((m as Monitor).url)),
               )
               .map((m: Monitor) => ({
                 id: typeof m.id === "string" ? m.id : crypto.randomUUID(),
-                url: m.url,
+                kind: m.kind === "collection" ? ("collection" as const) : ("url" as const),
+                url: m.kind === "collection" ? "" : m.url,
+                collectionId: m.kind === "collection" ? m.collectionId : undefined,
+                envId: m.envId === null || typeof m.envId === "string" ? m.envId : undefined,
+                notify: m.notify === true,
                 intervalSec:
                   typeof m.intervalSec === "number" && m.intervalSec >= 5 ? m.intervalSec : 60,
               })),

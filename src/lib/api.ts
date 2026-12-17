@@ -171,6 +171,8 @@ export interface PerfResult {
 }
 export const perfRequest = (request: HttpRequest, variables?: Record<string, string>) =>
   invoke<PerfResult>("perf_request", { request, variables: variables ?? null });
+/** A system notification (macOS Notification Center). */
+export const notify = (title: string, body: string) => invoke<void>("notify", { title, body });
 /** Small UI preferences kept in the app database (namespaced on the backend). */
 export const getUiPref = (key: string) => invoke<string | null>("get_ui_pref", { key });
 export const setUiPref = (key: string, value: string | null) => invoke<void>("set_ui_pref", { key, value });

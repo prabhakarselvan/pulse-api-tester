@@ -681,6 +681,37 @@ pub fn detect_system_proxy() -> HashMap<String, String> {
     out
 }
 
+/// Show a system notification. On macOS this goes through `osascript`, with
+/// the title and text passed as arguments (never spliced into the script).
+#[tauri::command]
+pub fn notify(title: String, body: String) -> Result<(), String> {
+    let clip = |s: &str, n: usize| -> String { s.chars().filter(|c| !c.is_control()).take(n).collect() };
+    let (title, body) = (clip(&title, 120), clip(&body, 400));
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("/usr/bin/osascript");
+        cmd.args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            &title,
+            &body,
+        ]);
+        // Wait in the background so the child is reaped.
+        std::thread::spawn(move || {
+            let _ = cmd.status();
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, body);
+    }
+    Ok(())
+}
+
 /// Load saved network settings at startup.
 pub(crate) fn load_net_settings(conn: &rusqlite::Connection) {
     if let Ok(Some(json)) = store::get_setting(conn, "net_settings") {

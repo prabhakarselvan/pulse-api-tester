@@ -46,6 +46,7 @@ pub fn run() {
             commands::set_net_settings,
             commands::detect_system_proxy,
             commands::perf_request,
+            commands::notify,
             mock::mock_start,
             mock::mock_stop,
             mock::mock_status,
