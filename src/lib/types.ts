@@ -92,6 +92,9 @@ export interface HttpRequest {
   proxyUrl: string;
   clientCertPem: string;
   clientKeyPem: string;
+  /** Request kind, saved with the request so WebSocket/SSE requests reopen in
+   *  the right mode. Absent or "" means HTTP. */
+  mode?: "http" | "ws" | "sse" | "";
 }
 
 export interface Timings {

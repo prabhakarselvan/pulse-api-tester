@@ -24,10 +24,9 @@ pub async fn send_request(
     // the mTLS private key — a replay log must never persist a private key.
     let mut req_for_history = history_request.unwrap_or_else(|| request.clone());
     req_for_history.client_key_pem = String::new();
-    let effective = match &variables {
-        Some(v) if !v.is_empty() => substitute_request(&request, v),
-        _ => request,
-    };
+    // Always substitute — even with no environment, `{{$guid}}`-style dynamic
+    // variables must resolve (an empty map used to skip substitution entirely).
+    let effective = substitute_request(&request, &variables.unwrap_or_default());
     let result = net::execute(effective).await;
 
     // Record in history (best-effort — never fail the request because of this).
@@ -57,10 +56,7 @@ pub async fn probe_request(
     request: HttpRequest,
     variables: Option<HashMap<String, String>>,
 ) -> Result<HttpResponse, String> {
-    let effective = match &variables {
-        Some(v) if !v.is_empty() => substitute_request(&request, v),
-        _ => request,
-    };
+    let effective = substitute_request(&request, &variables.unwrap_or_default());
     net::execute(effective).await
 }
 
@@ -91,21 +87,17 @@ pub async fn oauth2_token(
     auth: Auth,
     variables: Option<HashMap<String, String>>,
 ) -> Result<OAuthTokenResult, String> {
-    // Resolve {{vars}} in the OAuth fields first.
-    let a = match &variables {
-        Some(v) if !v.is_empty() => {
-            let mut a = auth.clone();
-            a.token_url = apply_vars(&a.token_url, v);
-            a.client_id = apply_vars(&a.client_id, v);
-            a.client_secret = apply_vars(&a.client_secret, v);
-            a.scope = apply_vars(&a.scope, v);
-            a.audience = apply_vars(&a.audience, v);
-            a.username = apply_vars(&a.username, v);
-            a.password = apply_vars(&a.password, v);
-            a
-        }
-        _ => auth,
-    };
+    // Resolve {{vars}} (and dynamic {{$…}} vars, even with no environment) in
+    // the OAuth fields first.
+    let v = variables.unwrap_or_default();
+    let mut a = auth;
+    a.token_url = apply_vars(&a.token_url, &v);
+    a.client_id = apply_vars(&a.client_id, &v);
+    a.client_secret = apply_vars(&a.client_secret, &v);
+    a.scope = apply_vars(&a.scope, &v);
+    a.audience = apply_vars(&a.audience, &v);
+    a.username = apply_vars(&a.username, &v);
+    a.password = apply_vars(&a.password, &v);
 
     if a.token_url.trim().is_empty() {
         return Err("OAuth2: token URL is empty".into());
@@ -185,6 +177,7 @@ pub async fn oauth2_token(
         proxy_url: String::new(),
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
+        mode: String::new(),
     };
 
     let resp = net::execute(token_req).await?;
@@ -418,11 +411,60 @@ pub fn read_text_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// True for IPv4 addresses that are globally routable (not private, loopback,
+/// link-local, CGNAT, documentation, benchmarking, multicast or reserved).
+fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    !(v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || o[0] == 0 // 0.0.0.0/8 "this network"
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 carrier-grade NAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF assignments
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+        || o[0] >= 240) // 240.0.0.0/4 reserved (incl. broadcast)
+}
+
+/// True only for a globally routable unicast IP. Anything else — private and
+/// internal ranges, link-local, unique-local IPv6, or input that isn't a plain
+/// IP address (hostnames, zone ids) — is refused, so an internal server address
+/// is never sent to the third-party geolocation service.
+pub(crate) fn is_public_ip(s: &str) -> bool {
+    use std::net::IpAddr;
+    let t = s.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = t.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_v4(v4);
+            }
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local (deprecated)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // 2001:db8::/32 documentation
+        }
+    }
+}
+
 /// Look up geo/ASN info for an IP via ipwho.is (reuses the instrumented client).
+/// Only public addresses are ever sent; private/internal ones are refused here,
+/// at the boundary, whatever the UI asks for.
 #[tauri::command]
 pub async fn geo_lookup(ip: String) -> Result<String, String> {
-    if ip.trim().is_empty() {
-        return Err("no ip".to_string());
+    let ip = ip.trim().to_string();
+    if !is_public_ip(&ip) {
+        return Err("private or reserved address — not looked up".to_string());
     }
     let req = HttpRequest {
         method: "GET".into(),
@@ -440,6 +482,7 @@ pub async fn geo_lookup(ip: String) -> Result<String, String> {
         proxy_url: String::new(),
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
+        mode: String::new(),
     };
     let res = net::execute(req).await?;
     Ok(res.body)
@@ -467,6 +510,7 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
         proxy_url: String::new(),
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
+        mode: String::new(),
     };
     let res = net::execute(req).await?;
     if res.status >= 400 {
@@ -577,7 +621,10 @@ fn apply_vars(s: &str, vars: &HashMap<String, String>) -> String {
 }
 
 /// Produce a copy of `req` with `{{variable}}` references resolved from `vars`.
-fn substitute_request(req: &HttpRequest, vars: &HashMap<String, String>) -> HttpRequest {
+/// Shared by HTTP sends and the WebSocket/SSE connectors. Every user-editable
+/// text field must be listed here — a field left out is sent as a literal
+/// `{{name}}` (src/lib/vars.ts mirrors this list for the undefined-var hint).
+pub(crate) fn substitute_request(req: &HttpRequest, vars: &HashMap<String, String>) -> HttpRequest {
     let mut r = req.clone();
     r.url = apply_vars(&r.url, vars);
     for kv in r.query_params.iter_mut() {
@@ -612,6 +659,11 @@ fn substitute_request(req: &HttpRequest, vars: &HashMap<String, String>) -> Http
     r.auth.client_secret = apply_vars(&r.auth.client_secret, vars);
     r.auth.scope = apply_vars(&r.auth.scope, vars);
     r.auth.audience = apply_vars(&r.auth.audience, vars);
+    r.auth.aws_access_key = apply_vars(&r.auth.aws_access_key, vars);
+    r.auth.aws_secret_key = apply_vars(&r.auth.aws_secret_key, vars);
+    r.auth.aws_region = apply_vars(&r.auth.aws_region, vars);
+    r.auth.aws_service = apply_vars(&r.auth.aws_service, vars);
+    r.auth.aws_session_token = apply_vars(&r.auth.aws_session_token, vars);
     r.proxy_url = apply_vars(&r.proxy_url, vars);
     r
 }
@@ -647,6 +699,7 @@ mod tests {
             proxy_url: String::new(),
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
+            mode: String::new(),
         };
 
         let out = substitute_request(&req, &vars);
@@ -705,5 +758,70 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(18_993), (2022, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1)); // leap-year boundary
+    }
+
+    #[test]
+    fn substitutes_variables_in_aws_signature_fields() {
+        let mut vars = HashMap::new();
+        vars.insert("ak".to_string(), "AKIDEXAMPLE".to_string());
+        vars.insert("sk".to_string(), "secret".to_string());
+        vars.insert("region".to_string(), "ap-southeast-1".to_string());
+        vars.insert("svc".to_string(), "execute-api".to_string());
+        vars.insert("tok".to_string(), "session-token".to_string());
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: "https://x.execute-api.ap-southeast-1.amazonaws.com/".into(),
+            query_params: vec![],
+            headers: vec![],
+            body: Body::default(),
+            auth: Auth {
+                kind: "awsv4".into(),
+                aws_access_key: "{{ak}}".into(),
+                aws_secret_key: "{{sk}}".into(),
+                aws_region: "{{region}}".into(),
+                aws_service: "{{svc}}".into(),
+                aws_session_token: "{{tok}}".into(),
+                ..Auth::default()
+            },
+            follow_redirects: true,
+            timeout_ms: 30_000,
+            verify_tls: true,
+            pre_request_script: String::new(),
+            post_response_script: String::new(),
+            reuse_connection: false,
+            proxy_url: String::new(),
+            client_cert_pem: String::new(),
+            client_key_pem: String::new(),
+            mode: String::new(),
+        };
+        let out = substitute_request(&req, &vars);
+        assert_eq!(out.auth.aws_access_key, "AKIDEXAMPLE");
+        assert_eq!(out.auth.aws_secret_key, "secret");
+        assert_eq!(out.auth.aws_region, "ap-southeast-1");
+        assert_eq!(out.auth.aws_service, "execute-api");
+        assert_eq!(out.auth.aws_session_token, "session-token");
+    }
+
+    #[test]
+    fn geo_lookup_only_accepts_public_ips() {
+        // Public addresses may be looked up.
+        for ip in ["8.8.8.8", "1.1.1.1", "13.250.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(is_public_ip(ip), "{ip} should be public");
+        }
+        // Internal, special-purpose or malformed input never leaves the machine.
+        for ip in [
+            "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.10", // RFC 1918
+            "127.0.0.1", "169.254.1.1", "100.64.0.1", "100.127.255.254", // loopback, link-local, CGNAT
+            "0.0.0.0", "255.255.255.255", "224.0.0.1", "240.0.0.1",
+            "192.0.2.1", "198.51.100.1", "203.0.113.1", "198.18.0.1", "192.0.0.8",
+            "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "fec0::1", "2001:db8::1",
+            "ff02::1", "::ffff:10.0.0.1", "fe80::1%en0",
+            "", "localhost", "intranet.corp", "10.0.0.1/8", "not-an-ip",
+        ] {
+            assert!(!is_public_ip(ip), "{ip:?} must be refused");
+        }
+        // 172.32/12 boundary: 172.32.x is public, 172.15.x is public.
+        assert!(is_public_ip("172.32.0.1"));
+        assert!(is_public_ip("172.15.255.255"));
     }
 }

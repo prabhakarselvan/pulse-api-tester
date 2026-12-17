@@ -3,7 +3,19 @@ import { ChevronDown, ChevronRight, MapPin, ShieldAlert, ShieldCheck } from "luc
 import type { CertInfo, HttpResponse } from "../lib/types";
 import { formatBytes, formatMs, methodColor, statusColor } from "../lib/format";
 import { geoLookup } from "../lib/api";
+import { isPublicIp } from "../lib/ip";
 import { InfoTip, cx } from "./ui";
+
+/** Remembered choice: look up public server IPs automatically (off by default,
+ *  because the lookup sends the IP to a third party, ipwho.is). */
+const GEO_AUTO_KEY = "pulse.geoAuto";
+function readGeoAuto(): boolean {
+  try {
+    return localStorage.getItem(GEO_AUTO_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 interface Geo {
   success?: boolean;
@@ -17,12 +29,14 @@ interface Geo {
   connection?: { asn?: number; org?: string; isp?: string };
 }
 
-function useGeo(ip: string | null): Geo | null {
+/** Geo/ASN for `ip` — fetched only while `enabled` (the caller allows that
+ *  only for public addresses the user chose to look up). */
+function useGeo(ip: string | null, enabled: boolean): Geo | null {
   const [geo, setGeo] = useState<Geo | null>(null);
   useEffect(() => {
     let cancelled = false;
     setGeo(null);
-    if (!ip) return;
+    if (!ip || !enabled) return;
     geoLookup(ip)
       .then((txt) => {
         if (cancelled) return;
@@ -39,7 +53,7 @@ function useGeo(ip: string | null): Geo | null {
     return () => {
       cancelled = true;
     };
-  }, [ip]);
+  }, [ip, enabled]);
   return geo;
 }
 
@@ -81,7 +95,22 @@ function detectInterceptor(certs: CertInfo[]): string | null {
 export function NetworkPanel({ res }: { res: HttpResponse }) {
   const t = res.timings;
   const n = res.network;
-  const geo = useGeo(n.dns.usedAddress ?? null);
+  // Server location is opt-in and public-only: a private/internal address is
+  // never sent anywhere; a public one only when the user asks (or enabled Auto).
+  const ip = n.dns.usedAddress ?? null;
+  const publicIp = ip ? isPublicIp(ip) : false;
+  const [geoAuto, setGeoAuto] = useState(readGeoAuto);
+  const [geoAskedFor, setGeoAskedFor] = useState<string | null>(null);
+  const lookupEnabled = !!ip && publicIp && (geoAuto || geoAskedFor === ip);
+  const geo = useGeo(ip, lookupEnabled);
+  const toggleGeoAuto = (on: boolean) => {
+    setGeoAuto(on);
+    try {
+      localStorage.setItem(GEO_AUTO_KEY, on ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  };
 
   const phases = [
     { key: "dns", label: "DNS", ms: t.dnsMs, color: "bg-indigo-500", tip: PHASE_TIPS.dns },
@@ -206,33 +235,70 @@ export function NetworkPanel({ res }: { res: HttpResponse }) {
         <Row label="Response size" value={`${formatBytes(n.responseSizeBytes)} on wire · ${formatBytes(res.bodySizeBytes)} decoded`} />
       </Section>
 
-      {/* Server location (geo / ASN) */}
-      {geo && !geo.failed && (
+      {/* Server location (geo / ASN) — opt-in, public addresses only */}
+      {ip && (
         <Section
           title="Server location"
           right={
-            <span className="inline-flex items-center gap-1 text-xs text-slate-400">
-              <MapPin size={13} /> {geo.flag?.emoji ?? ""}
-            </span>
+            publicIp ? (
+              <label
+                className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400"
+                title="Look up public server IPs automatically (each lookup sends the IP to ipwho.is)"
+              >
+                <input
+                  type="checkbox"
+                  checked={geoAuto}
+                  onChange={(e) => toggleGeoAuto(e.target.checked)}
+                  className="h-3 w-3 cursor-pointer accent-indigo-500"
+                />
+                Auto
+              </label>
+            ) : (
+              <MapPin size={13} className="text-slate-400" />
+            )
           }
         >
-          <Row
-            label="Location"
-            tip="Approximate geographic location of the server IP, from an IP geolocation database (ipwho.is)."
-            value={
-              [geo.city, geo.region, geo.country].filter(Boolean).join(", ") || "—"
-            }
-          />
-          {geo.connection?.asn != null && (
-            <Row
-              label="Network (ASN)"
-              tip="Autonomous System Number — the network that announces this IP, typically the hosting provider or ISP."
-              value={`AS${geo.connection.asn}${geo.connection.org ? ` · ${geo.connection.org}` : ""}`}
-            />
-          )}
-          {geo.connection?.isp && <Row label="ISP" value={geo.connection.isp} />}
-          {geo.latitude != null && geo.longitude != null && (
-            <Row label="Coordinates" value={`${geo.latitude}, ${geo.longitude}`} />
+          {!publicIp ? (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Private or internal address — location lookup skipped. Nothing was sent.
+            </p>
+          ) : !lookupEnabled ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <button
+                onClick={() => setGeoAskedFor(ip)}
+                className="no-drag inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-600 transition hover:border-indigo-400 hover:text-indigo-600 dark:border-white/10 dark:text-slate-300 dark:hover:text-indigo-300"
+              >
+                <MapPin size={12} /> Look up location
+              </button>
+              <span className="text-[11px] text-slate-400">Sends {ip} to ipwho.is</span>
+            </div>
+          ) : !geo ? (
+            <p className="text-xs text-slate-400">Looking up {ip}…</p>
+          ) : geo.failed ? (
+            <p className="text-xs text-slate-400">Location unavailable for {ip}.</p>
+          ) : (
+            <>
+              <Row
+                label="Location"
+                tip="Approximate geographic location of the server IP, from an IP geolocation database (ipwho.is)."
+                value={
+                  `${geo.flag?.emoji ? geo.flag.emoji + " " : ""}${
+                    [geo.city, geo.region, geo.country].filter(Boolean).join(", ") || "—"
+                  }`
+                }
+              />
+              {geo.connection?.asn != null && (
+                <Row
+                  label="Network (ASN)"
+                  tip="Autonomous System Number — the network that announces this IP, typically the hosting provider or ISP."
+                  value={`AS${geo.connection.asn}${geo.connection.org ? ` · ${geo.connection.org}` : ""}`}
+                />
+              )}
+              {geo.connection?.isp && <Row label="ISP" value={geo.connection.isp} />}
+              {geo.latitude != null && geo.longitude != null && (
+                <Row label="Coordinates" value={`${geo.latitude}, ${geo.longitude}`} />
+              )}
+            </>
           )}
         </Section>
       )}

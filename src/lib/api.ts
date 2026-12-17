@@ -127,10 +127,18 @@ export type StreamEvent =
 
 export { Channel };
 
-export const wsConnect = (request: HttpRequest, onEvent: Channel<StreamEvent>) =>
-  invoke<string>("ws_connect", { request, onEvent });
+// `variables` resolve {{vars}} in the URL, params, headers and auth — the same
+// substitution an HTTP send gets.
+export const wsConnect = (
+  request: HttpRequest,
+  variables: Record<string, string>,
+  onEvent: Channel<StreamEvent>,
+) => invoke<string>("ws_connect", { request, variables, onEvent });
 export const wsSend = (id: string, text: string) => invoke<void>("ws_send", { id, text });
 export const wsClose = (id: string) => invoke<void>("ws_close", { id });
-export const sseConnect = (request: HttpRequest, onEvent: Channel<StreamEvent>) =>
-  invoke<string>("sse_connect", { request, onEvent });
+export const sseConnect = (
+  request: HttpRequest,
+  variables: Record<string, string>,
+  onEvent: Channel<StreamEvent>,
+) => invoke<string>("sse_connect", { request, variables, onEvent });
 export const sseClose = (id: string) => invoke<void>("sse_close", { id });

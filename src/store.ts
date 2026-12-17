@@ -512,12 +512,49 @@ export const useStore = create<State>((set, get) => {
             request: t.request,
             activeId: t.activeId,
             requestMode: t.requestMode,
+            // Keep the tab linked to its collection item so Save still
+            // updates that item after a restart.
+            collectionSource: t.collectionSource,
           })),
         }),
       );
     } catch {
       /* ignore */
     }
+  };
+  // Edits (typing in the URL, headers, body, scripts…) persist shortly after
+  // the user pauses, and anything still pending is flushed when the window is
+  // hidden or closed — so quitting never loses a recent edit. Structural
+  // changes (new/switch/close tab, load, send) still persist immediately.
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  const persistSoon = () => {
+    if (persistTimer) clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistTabs();
+    }, 400);
+  };
+  const flushPersist = () => {
+    if (!persistTimer) return;
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    persistTabs();
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", flushPersist);
+    window.addEventListener("beforeunload", flushPersist);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushPersist();
+    });
+  }
+  // The request's kind, as stored with it (absent/"" = HTTP).
+  const modeOf = (r: HttpRequest): RequestMode =>
+    r.mode === "ws" || r.mode === "sse" ? r.mode : "http";
+  // Replacing the active tab's request ends any realtime connection that tab
+  // owns, so a live socket never appears to belong to a different request.
+  const dropOwnedRealtime = () => {
+    const { rt, activeTabId } = get();
+    if (rt.connId && rt.ownerTabId === activeTabId) void get().rtDisconnect();
   };
   const first = freshTab();
 
@@ -723,10 +760,20 @@ export const useStore = create<State>((set, get) => {
 
   sidebarTab: "history",
 
-  setRequest: (r) => set({ request: r }),
-  setRequestName: (name) => set({ requestName: name }),
-  patch: (partial) => set((s) => ({ request: { ...s.request, ...partial } })),
+  setRequest: (r) => {
+    set({ request: r });
+    persistSoon();
+  },
+  setRequestName: (name) => {
+    set({ requestName: name });
+    persistSoon();
+  },
+  patch: (partial) => {
+    set((s) => ({ request: { ...s.request, ...partial } }));
+    persistSoon();
+  },
   newRequest: () => {
+    dropOwnedRealtime();
     bumpToken(get().activeTabId);
     set(flatFromTab(freshTab()));
     persistTabs();
@@ -859,6 +906,23 @@ export const useStore = create<State>((set, get) => {
             if (!req.body || typeof req.body !== "object") req.body = defaultRequest().body;
             const mode: RequestMode =
               d.requestMode === "ws" || d.requestMode === "sse" ? d.requestMode : "http";
+            req.mode = mode;
+            // Restore the collection link only if it's well-formed.
+            const cs = d.collectionSource;
+            const collectionSource: CollectionSource | null =
+              cs &&
+              typeof cs === "object" &&
+              typeof cs.collectionId === "string" &&
+              typeof cs.itemId === "string" &&
+              typeof cs.itemName === "string" &&
+              typeof cs.collectionName === "string"
+                ? {
+                    collectionId: cs.collectionId,
+                    itemId: cs.itemId,
+                    itemName: cs.itemName,
+                    collectionName: cs.collectionName,
+                  }
+                : null;
             return {
               ...freshTab(),
               id: typeof d.id === "string" ? d.id : crypto.randomUUID(),
@@ -866,6 +930,7 @@ export const useStore = create<State>((set, get) => {
               request: req,
               activeId: d.activeId ?? null,
               requestMode: mode,
+              collectionSource,
             };
           });
           const activeTabId = tabs.some((t) => t.id === data.activeTabId)
@@ -950,6 +1015,7 @@ export const useStore = create<State>((set, get) => {
     // "Save as new" forks the request into the Saved list; it is now linked to
     // that saved item (activeId), no longer to any origin collection item.
     set({ activeId: saved.id, requestName: saved.name, collectionSource: null });
+    persistSoon();
     await get().refreshSaved();
   },
 
@@ -965,10 +1031,12 @@ export const useStore = create<State>((set, get) => {
   },
 
   loadSaved: (item) => {
+    dropOwnedRealtime();
     bumpToken(get().activeTabId);
     set({
       ...flatFromTab(freshTab()),
       request: structuredClone(item.request),
+      requestMode: modeOf(item.request),
       activeId: item.id,
       requestName: item.name,
     });
@@ -976,22 +1044,35 @@ export const useStore = create<State>((set, get) => {
   },
 
   loadHistory: (entry) => {
+    dropOwnedRealtime();
     bumpToken(get().activeTabId);
-    set({ ...flatFromTab(freshTab()), request: structuredClone(entry.request) });
+    set({
+      ...flatFromTab(freshTab()),
+      request: structuredClone(entry.request),
+      requestMode: modeOf(entry.request),
+    });
     persistTabs();
   },
 
   loadRequest: (req, name = "") => {
-    bumpToken(get().activeTabId);
-    set({ ...flatFromTab(freshTab()), request: structuredClone(req), requestName: name });
-    persistTabs();
-  },
-
-  loadCollectionRequest: (source, req) => {
+    dropOwnedRealtime();
     bumpToken(get().activeTabId);
     set({
       ...flatFromTab(freshTab()),
       request: structuredClone(req),
+      requestMode: modeOf(req),
+      requestName: name,
+    });
+    persistTabs();
+  },
+
+  loadCollectionRequest: (source, req) => {
+    dropOwnedRealtime();
+    bumpToken(get().activeTabId);
+    set({
+      ...flatFromTab(freshTab()),
+      request: structuredClone(req),
+      requestMode: modeOf(req),
       requestName: source.itemName,
       collectionSource: source,
     });
@@ -1022,6 +1103,7 @@ export const useStore = create<State>((set, get) => {
     await get().upsertCollection({ ...col, items });
     // Keep the in-memory source label in sync with the possibly-renamed item.
     set({ collectionSource: { ...collectionSource, itemName: newName } });
+    persistSoon();
   },
 
   // --- Collections ---
@@ -1364,7 +1446,13 @@ export const useStore = create<State>((set, get) => {
   setRequestMode: (m) => {
     // Switching protocol tears down any live realtime connection.
     if (m !== get().requestMode && get().rt.connId) get().rtDisconnect();
-    get().updateTab(get().activeTabId, { requestMode: m });
+    // Mirror the mode onto the request itself so Save/collections store it and
+    // a saved WebSocket/SSE request reopens in the same mode.
+    get().updateTab(get().activeTabId, {
+      requestMode: m,
+      request: { ...get().request, mode: m },
+    });
+    persistSoon();
   },
 
   // --- Realtime (WebSocket / SSE) ---
@@ -1374,11 +1462,19 @@ export const useStore = create<State>((set, get) => {
 
     const mode = get().requestMode;
     if (mode !== "ws" && mode !== "sse") return;
-    const request = get().request;
+    let request = get().request;
     if (!request.url.trim()) {
       set({ rt: { ...freshRt(), status: "error", error: "Enter a URL to connect." } });
       return;
     }
+    // Same resolution as an HTTP send: collection/folder-inherited auth here,
+    // {{variables}} (env + script + dynamic) in the backend.
+    if (request.auth.kind === "inherit") {
+      const src = get().collectionSource;
+      const col = src ? get().collections.find((c) => c.id === src.collectionId) : undefined;
+      request = resolveRequestAuth(structuredClone(request), col, src?.itemId);
+    }
+    const vars = get().activeVars();
 
     const myEpoch = ++rtEpoch;
     set({
@@ -1402,8 +1498,8 @@ export const useStore = create<State>((set, get) => {
     try {
       const id =
         mode === "ws"
-          ? await api.wsConnect(request, channel)
-          : await api.sseConnect(request, channel);
+          ? await api.wsConnect(request, vars, channel)
+          : await api.sseConnect(request, vars, channel);
       // Only adopt the id if we're still the current attempt.
       if (myEpoch === rtEpoch) set((s) => ({ rt: { ...s.rt, connId: id } }));
       else {

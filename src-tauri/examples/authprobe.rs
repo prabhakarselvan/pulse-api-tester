@@ -24,6 +24,7 @@ fn base_request(url: String) -> HttpRequest {
         proxy_url: String::new(),
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
+        mode: String::new(),
     }
 }
 

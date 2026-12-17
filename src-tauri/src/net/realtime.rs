@@ -7,7 +7,6 @@
 
 use crate::model::{Connection, DnsInfo, HttpRequest, NetworkInfo, Timings, TlsInfo};
 use crate::net::{client, stream};
-use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{HeaderName, HeaderValue};
 use http_body_util::BodyExt;
@@ -93,6 +92,13 @@ fn open_event(conn_dns: DnsInfo, conn_tls: Option<TlsInfo>, connection: Connecti
     }
 }
 
+/// Resolve `{{variables}}` (incl. dynamic `{{$…}}` ones) with the same
+/// substitution an HTTP send uses, so realtime requests honour the active
+/// environment like everything else.
+fn resolve(request: HttpRequest, variables: Option<HashMap<String, String>>) -> HttpRequest {
+    crate::commands::substitute_request(&request, &variables.unwrap_or_default())
+}
+
 /// Collect the request's enabled headers + applied auth into a flat list.
 fn flat_headers(req: &HttpRequest) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -110,9 +116,17 @@ fn flat_headers(req: &HttpRequest) -> Vec<(String, String)> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn ws_connect(request: HttpRequest, on_event: Channel<StreamEvent>) -> Result<String, String> {
+pub async fn ws_connect(
+    request: HttpRequest,
+    variables: Option<HashMap<String, String>>,
+    on_event: Channel<StreamEvent>,
+) -> Result<String, String> {
+    let request = resolve(request, variables);
     let id = uuid::Uuid::new_v4().to_string();
-    let url = normalize_ws_url(&request.url).map_err(|e| format!("{e:#}"))?;
+    // Same URL rules as an HTTP send (enabled params and a query-param API key
+    // appended), then coerced to ws:// or wss://.
+    let built = client::build_url(&request).map_err(|e| format!("{e:#}"))?;
+    let url = normalize_ws_url(built.as_str()).map_err(|e| format!("{e:#}"))?;
     let is_tls = url.scheme() == "wss";
 
     let conn = stream::connect_stream(&url, is_tls, &request)
@@ -276,9 +290,15 @@ fn normalize_ws_url(raw: &str) -> anyhow::Result<Url> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn sse_connect(request: HttpRequest, on_event: Channel<StreamEvent>) -> Result<String, String> {
+pub async fn sse_connect(
+    request: HttpRequest,
+    variables: Option<HashMap<String, String>>,
+    on_event: Channel<StreamEvent>,
+) -> Result<String, String> {
+    let request = resolve(request, variables);
     let id = uuid::Uuid::new_v4().to_string();
-    let url = normalize_http_url(&request.url).map_err(|e| format!("{e:#}"))?;
+    let built = client::build_url(&request).map_err(|e| format!("{e:#}"))?;
+    let url = normalize_http_url(built.as_str()).map_err(|e| format!("{e:#}"))?;
     let is_tls = url.scheme() == "https";
 
     let conn = stream::connect_stream(&url, is_tls, &request)
@@ -295,11 +315,27 @@ pub async fn sse_connect(request: HttpRequest, on_event: Channel<StreamEvent>) -
         let _ = http_conn.await;
     });
 
-    let mut headers = flat_headers(&request);
+    // Method + body as authored: many event streams are POST (e.g. streaming
+    // LLM APIs). Headers, body, default Content-Type and auth (incl. SigV4) are
+    // built exactly as an HTTP send builds them. GET/HEAD carry no body, so
+    // prepare those as body-less (no stray Content-Type; signatures match).
+    let mut method = request.method.trim().to_uppercase();
+    if method.is_empty() {
+        method = "GET".into();
+    }
+    let to_prepare = if method == "GET" || method == "HEAD" {
+        let mut r = request.clone();
+        r.body = Default::default();
+        r
+    } else {
+        request.clone()
+    };
+    let prepared = client::prepare_request(&to_prepare).map_err(|e| format!("{e:#}"))?;
+    let mut headers = prepared.headers;
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
         headers.push(("Accept".into(), "text/event-stream".into()));
     }
-    let hyper_req = client::build_hyper_request(&url, "GET", &headers, Bytes::new(), false)
+    let hyper_req = client::build_hyper_request(&url, &method, &headers, prepared.body, false)
         .map_err(|e| format!("{e:#}"))?;
 
     sender
@@ -462,6 +498,45 @@ fn normalize_http_url(raw: &str) -> anyhow::Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn req_from(json: &str) -> HttpRequest {
+        serde_json::from_str(json).expect("valid request json")
+    }
+
+    #[test]
+    fn ws_url_resolves_vars_and_appends_enabled_params() {
+        let mut vars = HashMap::new();
+        vars.insert("host".to_string(), "echo.example.com".to_string());
+        vars.insert("tok".to_string(), "abc".to_string());
+        let req = resolve(
+            req_from(
+                r#"{"url":"{{host}}/socket","queryParams":[
+                    {"enabled":true,"key":"token","value":"{{tok}}"},
+                    {"enabled":false,"key":"off","value":"x"}]}"#,
+            ),
+            Some(vars),
+        );
+        let built = client::build_url(&req).unwrap();
+        let url = normalize_ws_url(built.as_str()).unwrap();
+        assert_eq!(url.as_str(), "wss://echo.example.com/socket?token=abc");
+    }
+
+    #[test]
+    fn realtime_resolves_dynamic_vars_without_an_environment() {
+        let req = resolve(req_from(r#"{"url":"wss://x.example.com/{{$timestamp}}"}"#), None);
+        let tail = req.url.rsplit('/').next().unwrap();
+        assert!(tail.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty(), "url={}", req.url);
+    }
+
+    #[test]
+    fn sse_http_url_keeps_scheme_and_params() {
+        let req = req_from(
+            r#"{"url":"http://localhost:8080/events","queryParams":[{"enabled":true,"key":"since","value":"5"}]}"#,
+        );
+        let built = client::build_url(&req).unwrap();
+        let url = normalize_http_url(built.as_str()).unwrap();
+        assert_eq!(url.as_str(), "http://localhost:8080/events?since=5");
+    }
 
     #[test]
     fn sse_boundary_detects_separators() {

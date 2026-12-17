@@ -31,6 +31,7 @@ async fn main() {
         proxy_url: String::new(),
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
+        mode: String::new(),
     };
 
     match net::execute(req).await {

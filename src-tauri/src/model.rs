@@ -233,6 +233,10 @@ pub struct HttpRequest {
     /// Optional client private key (PEM) for mutual TLS.
     #[serde(default)]
     pub client_key_pem: String,
+    /// Request kind: "" or "http" (default), "ws" or "sse". Stored with the
+    /// request so a saved WebSocket/SSE request reopens in the right mode.
+    #[serde(default)]
+    pub mode: String,
 }
 
 fn default_method() -> String {

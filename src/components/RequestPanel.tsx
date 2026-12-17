@@ -143,10 +143,13 @@ export function RequestPanel() {
       {/* Method + URL + Send/Connect */}
       <div className="flex items-stretch gap-2">
         <div className="flex flex-1 items-stretch overflow-hidden rounded-lg border border-slate-200 bg-white focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:border-white/10 dark:bg-white/[0.03]">
-          {isHttp && (
+          {/* HTTP and SSE choose a method (many event streams are POST);
+              a WebSocket handshake is always GET, so it shows a label. */}
+          {requestMode !== "ws" && (
             <select
               value={request.method}
               onChange={(e) => patch({ method: e.target.value })}
+              title={requestMode === "sse" ? "Method for the event-stream request" : undefined}
               className={cx(
                 "no-drag cursor-pointer border-r border-slate-200 bg-transparent px-3 text-sm font-bold outline-none dark:border-white/10",
                 methodColor(request.method),
@@ -159,7 +162,7 @@ export function RequestPanel() {
               ))}
             </select>
           )}
-          {!isHttp && (
+          {requestMode === "ws" && (
             <span className="flex items-center border-r border-slate-200 px-3 text-xs font-bold uppercase text-indigo-500 dark:border-white/10">
               {requestMode}
             </span>

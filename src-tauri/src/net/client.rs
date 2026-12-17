@@ -1029,12 +1029,14 @@ fn http_version_string(is_h2: bool, v: &Version) -> String {
 // Request construction
 // ---------------------------------------------------------------------------
 
-struct Prepared {
-    headers: Vec<(String, String)>,
-    body: Bytes,
+pub(crate) struct Prepared {
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Bytes,
 }
 
-fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
+/// Build the outgoing headers + body exactly as a send would (enabled headers,
+/// default Content-Type, SOAPAction, auth incl. SigV4). Shared with SSE.
+pub(crate) fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
     let mut headers: Vec<(String, String)> = Vec::new();
     for h in &req.headers {
         if h.enabled && !h.key.trim().is_empty() {
@@ -1119,7 +1121,9 @@ fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
     Ok(Prepared { headers, body })
 }
 
-fn build_url(req: &HttpRequest) -> anyhow::Result<Url> {
+/// The request URL with enabled query params (and a query-param API key)
+/// appended. Shared with the WebSocket/SSE connectors.
+pub(crate) fn build_url(req: &HttpRequest) -> anyhow::Result<Url> {
     let raw = req.url.trim();
     if raw.is_empty() {
         bail!("URL is empty");
@@ -1547,6 +1551,7 @@ mod tests {
             proxy_url: String::new(),
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
+            mode: String::new(),
         };
         let url = build_url(&req).unwrap();
         assert_eq!(url.scheme(), "https");
@@ -1580,6 +1585,7 @@ mod tests {
             proxy_url: String::new(),
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
+            mode: String::new(),
         };
         let url = build_url(&req).unwrap();
         let q = url.query().unwrap();
@@ -1652,6 +1658,7 @@ mod tests {
             proxy_url: String::new(),
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
+            mode: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
@@ -1692,6 +1699,7 @@ mod tests {
             proxy_url: String::new(),
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
+            mode: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
