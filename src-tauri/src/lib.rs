@@ -49,6 +49,8 @@ pub fn run() {
             commands::delete_env,
             commands::get_active_env,
             commands::set_active_env,
+            commands::get_globals,
+            commands::set_globals,
             commands::list_collections,
             commands::save_collection,
             commands::delete_collection,

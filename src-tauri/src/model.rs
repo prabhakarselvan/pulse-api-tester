@@ -54,7 +54,8 @@ pub struct MultipartField {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Body {
-    /// "none" | "json" | "text" | "form" | "multipart" | "binary" | "graphql" | "soap"
+    /// "none" | "json" | "text" | "xml" | "html" | "javascript" | "form" |
+    /// "multipart" | "binary" | "graphql" | "soap"
     pub mode: String,
     /// Raw text for json/text/soap (the SOAP envelope), and the query for graphql.
     #[serde(default)]
@@ -237,6 +238,12 @@ pub struct HttpRequest {
     /// request so a saved WebSocket/SSE request reopens in the right mode.
     #[serde(default)]
     pub mode: String,
+    /// Markdown notes about this request (Postman's request documentation).
+    #[serde(default)]
+    pub description: String,
+    /// Values for `:name` path segments in the URL (Postman path variables).
+    #[serde(default)]
+    pub path_variables: Vec<KeyValue>,
 }
 
 fn default_method() -> String {
@@ -427,6 +434,14 @@ pub struct CollectionItem {
     /// or empty = no override at this level).
     #[serde(default)]
     pub auth: Auth,
+    /// Folder documentation (markdown).
+    #[serde(default)]
+    pub description: String,
+    /// Folder-level scripts, run for every request inside the folder.
+    #[serde(default)]
+    pub pre_request_script: String,
+    #[serde(default)]
+    pub post_response_script: String,
 }
 
 /// A named collection: a tree of folders and saved requests (Postman-style).
@@ -441,6 +456,28 @@ pub struct Collection {
     /// Collection-level auth that descendant requests can inherit.
     #[serde(default)]
     pub auth: Auth,
+    /// Collection variables: resolve for every request in this collection.
+    #[serde(default)]
+    pub variables: Vec<KeyValue>,
+    /// Collection documentation (markdown).
+    #[serde(default)]
+    pub description: String,
+    /// Collection-level scripts, run for every request in the collection.
+    #[serde(default)]
+    pub pre_request_script: String,
+    #[serde(default)]
+    pub post_response_script: String,
+}
+
+/// The collection-level fields kept in the `extra` JSON column (everything
+/// beyond id/name/items/auth), so new fields need no further migrations.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CollectionExtra {
+    pub variables: Vec<KeyValue>,
+    pub description: String,
+    pub pre_request_script: String,
+    pub post_response_script: String,
 }
 
 /// A named environment: a set of `{{variable}}` substitutions.

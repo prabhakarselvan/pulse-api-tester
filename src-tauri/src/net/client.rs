@@ -1133,25 +1133,193 @@ pub(crate) fn build_url(req: &HttpRequest) -> anyhow::Result<Url> {
     } else {
         format!("https://{raw}")
     };
+    let with_scheme = apply_path_variables(&with_scheme, &req.path_variables);
     let mut url = Url::parse(&with_scheme).with_context(|| format!("invalid URL: {raw}"))?;
-    let has_params = req.query_params.iter().any(|p| p.enabled && !p.key.is_empty());
-    let has_apikey_query = req.auth.kind == "apikey"
-        && req.auth.api_key_in == "query"
-        && !req.auth.api_key_name.is_empty();
-    // Only touch the query string when we actually have something to append —
-    // entering `query_pairs_mut()` with zero pairs leaves a spurious empty `?`.
-    if has_params || has_apikey_query {
-        let mut qp = url.query_pairs_mut();
-        for p in &req.query_params {
-            if p.enabled && !p.key.is_empty() {
-                qp.append_pair(&p.key, &p.value);
-            }
-        }
-        if has_apikey_query {
-            qp.append_pair(&req.auth.api_key_name, &req.auth.api_key_value);
-        }
+
+    // The URL's own query string, as typed, is authoritative (the editor keeps
+    // the Params table mirrored into it, like Postman). Enabled params it
+    // doesn't already carry — a request saved before mirroring, or an import
+    // that keeps them separate — are appended. Values are raw URL text, so they
+    // are only minimally encoded: an existing `%20` is never encoded twice.
+    let existing: Vec<(String, String)> = url.query().map(raw_query_pairs).unwrap_or_default();
+    let mut extra: Vec<String> = req
+        .query_params
+        .iter()
+        .filter(|p| p.enabled && !p.key.is_empty())
+        .filter(|p| {
+            let (k, v) = (pct_decode(&p.key), pct_decode(&p.value));
+            !existing.iter().any(|(ek, ev)| *ek == k && *ev == v)
+        })
+        .map(|p| query_pair(&p.key, &p.value))
+        .collect();
+    if req.auth.kind == "apikey" && req.auth.api_key_in == "query" && !req.auth.api_key_name.is_empty() {
+        extra.push(query_pair(&req.auth.api_key_name, &req.auth.api_key_value));
+    }
+    // Only touch the query when there is something to add, so no stray `?`.
+    if !extra.is_empty() {
+        let joined = match url.query() {
+            Some(q) if !q.is_empty() => format!("{q}&{}", extra.join("&")),
+            _ => extra.join("&"),
+        };
+        url.set_query(Some(&joined));
     }
     Ok(url)
+}
+
+/// `key=value` (or bare `key` for an empty value, as Postman writes it) with
+/// only the characters that would break the query's structure encoded.
+fn query_pair(key: &str, value: &str) -> String {
+    let k = encode_query_component(key, true);
+    if value.is_empty() {
+        k
+    } else {
+        format!("{k}={}", encode_query_component(value, false))
+    }
+}
+
+/// Minimal encoding for raw query text: keep valid `%XX` escapes and URL-safe
+/// characters (incl. `+`, `/`, `?`, `:`), encode structure-breaking `&`, `#`
+/// (and `=` in keys), stray `%`, spaces, quotes/brackets and non-ASCII bytes.
+fn encode_query_component(s: &str, is_key: bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let valid_escape = b == b'%'
+            && bytes.get(i + 1).is_some_and(|c| c.is_ascii_hexdigit())
+            && bytes.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit());
+        let keep = valid_escape
+            || (b.is_ascii_graphic()
+                && !matches!(b, b'&' | b'#' | b'%' | b'"' | b'<' | b'>' | b'`' | b'\\' | b'{' | b'}' | b'|' | b'^')
+                && !(is_key && b == b'='));
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Split a raw query string into percent-decoded (key, value) pairs. Unlike
+/// form decoding, `+` stays a plus (Postman sends query text as written).
+fn raw_query_pairs(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (pct_decode(k), pct_decode(v)),
+            None => (pct_decode(pair), String::new()),
+        })
+        .collect()
+}
+
+/// Decode `%XX` escapes (lossy UTF-8); anything else is left as written.
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(h), Some(l)) = (
+                bytes.get(i + 1).and_then(|c| (*c as char).to_digit(16)),
+                bytes.get(i + 2).and_then(|c| (*c as char).to_digit(16)),
+            ) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Replace `:name` path segments with their path-variable values (Postman
+/// path variables). Only the path is touched — never the scheme, the
+/// `host:port`, the query or the fragment.
+pub(crate) fn apply_path_variables(url: &str, vars: &[KeyValue]) -> String {
+    if !vars.iter().any(|v| v.enabled && !v.key.is_empty()) || !url.contains(':') {
+        return url.to_string();
+    }
+    let (prefix, rest) = match url.find("://") {
+        Some(i) => {
+            let after = &url[i + 3..];
+            let path_start = after
+                .find(['/', '?', '#'])
+                .map(|p| i + 3 + p)
+                .unwrap_or(url.len());
+            url.split_at(path_start)
+        }
+        None => ("", url),
+    };
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, tail) = rest.split_at(path_end);
+    let replaced: Vec<String> = path
+        .split('/')
+        .map(|seg| {
+            if let Some(name) = seg.strip_prefix(':') {
+                if let Some(v) = vars.iter().find(|v| v.enabled && v.key == name) {
+                    return v.value.clone();
+                }
+            }
+            seg.to_string()
+        })
+        .collect();
+    format!("{prefix}{}{tail}", replaced.join("/"))
+}
+
+/// Remove `//` and `/* */` comments outside string literals from a JSON body,
+/// as Postman does, so a commented body still goes out as valid JSON.
+pub(crate) fn strip_json_comments(src: &str) -> String {
+    if !src.contains("//") && !src.contains("/*") {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let (mut in_str, mut escaped) = (false, false);
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                // Line comment: drop up to (not including) the newline.
+                while let Some(&n) = chars.peek() {
+                    if n == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = '\0';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub(crate) fn build_hyper_request(
@@ -1205,12 +1373,24 @@ fn build_body(body: &Body) -> anyhow::Result<(Bytes, Option<String>)> {
     match body.mode.as_str() {
         "none" | "" => Ok((Bytes::new(), None)),
         "json" => Ok((
-            Bytes::from(body.raw.clone().into_bytes()),
+            Bytes::from(strip_json_comments(&body.raw).into_bytes()),
             Some("application/json".into()),
         )),
         "text" => Ok((
             Bytes::from(body.raw.clone().into_bytes()),
             Some("text/plain; charset=utf-8".into()),
+        )),
+        "xml" => Ok((
+            Bytes::from(body.raw.clone().into_bytes()),
+            Some("application/xml".into()),
+        )),
+        "html" => Ok((
+            Bytes::from(body.raw.clone().into_bytes()),
+            Some("text/html; charset=utf-8".into()),
+        )),
+        "javascript" => Ok((
+            Bytes::from(body.raw.clone().into_bytes()),
+            Some("application/javascript".into()),
         )),
         "form" => {
             let encoded = urlencode_form(&body.form);
@@ -1552,6 +1732,8 @@ mod tests {
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
             mode: String::new(),
+            description: String::new(),
+            path_variables: vec![],
         };
         let url = build_url(&req).unwrap();
         assert_eq!(url.scheme(), "https");
@@ -1586,10 +1768,12 @@ mod tests {
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
             mode: String::new(),
+            description: String::new(),
+            path_variables: vec![],
         };
         let url = build_url(&req).unwrap();
         let q = url.query().unwrap();
-        assert!(q.contains("q=rust+lang"));
+        assert!(q.contains("q=rust%20lang"));
         assert!(!q.contains("skip"));
     }
 
@@ -1659,6 +1843,8 @@ mod tests {
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
             mode: String::new(),
+            description: String::new(),
+            path_variables: vec![],
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
@@ -1700,6 +1886,8 @@ mod tests {
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
             mode: String::new(),
+            description: String::new(),
+            path_variables: vec![],
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
@@ -1715,5 +1903,94 @@ mod tests {
             .headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("soapaction")));
+    }
+
+    fn pv(k: &str, v: &str) -> KeyValue {
+        KeyValue { enabled: true, key: k.into(), value: v.into() }
+    }
+
+    #[test]
+    fn path_variables_replace_only_path_segments() {
+        let vars = [pv("id", "42"), pv("postId", "7")];
+        assert_eq!(
+            apply_path_variables("https://api.test:8443/users/:id/posts/:postId?x=:id#:id", &vars),
+            "https://api.test:8443/users/42/posts/7?x=:id#:id"
+        );
+        // Unknown names and disabled rows are left alone; no path → unchanged.
+        let off = [KeyValue { enabled: false, key: "id".into(), value: "9".into() }];
+        assert_eq!(apply_path_variables("https://h/u/:id/:other", &off), "https://h/u/:id/:other");
+        assert_eq!(apply_path_variables("https://h:80", &vars), "https://h:80");
+        // Through build_url, path vars and params combine.
+        let req: HttpRequest = serde_json::from_str(
+            r#"{"url":"https://api.test/users/:id","pathVariables":[{"key":"id","value":"5"}],
+                "queryParams":[{"key":"full","value":"1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(build_url(&req).unwrap().as_str(), "https://api.test/users/5?full=1");
+    }
+
+    fn url_of(json: &str) -> String {
+        let req: HttpRequest = serde_json::from_str(json).unwrap();
+        build_url(&req).unwrap().to_string()
+    }
+
+    #[test]
+    fn query_in_url_is_authoritative_and_params_are_not_duplicated() {
+        // New model: the URL already carries the (mirrored) params.
+        assert_eq!(
+            url_of(r#"{"url":"https://x.test/s?q=a%20b&n=1","queryParams":[
+                {"key":"q","value":"a%20b"},{"key":"n","value":"1"}]}"#),
+            "https://x.test/s?q=a%20b&n=1"
+        );
+        // Postman-imported raw values are not encoded twice.
+        assert_eq!(
+            url_of(r#"{"url":"https://x.test/s","queryParams":[{"key":"q","value":"a%20b"}]}"#),
+            "https://x.test/s?q=a%20b"
+        );
+        // Structure-breaking characters in an appended value are encoded.
+        assert_eq!(
+            url_of(r#"{"url":"https://x.test/s","queryParams":[{"key":"q","value":"a&b c#d"}]}"#),
+            "https://x.test/s?q=a%26b%20c%23d"
+        );
+        // Mixed older data: URL query plus an extra table param → only the extra is added.
+        assert_eq!(
+            url_of(r#"{"url":"https://x.test/s?y=2","queryParams":[
+                {"key":"y","value":"2"},{"key":"a","value":"1"}]}"#),
+            "https://x.test/s?y=2&a=1"
+        );
+        // A key-only param stays bare, like Postman.
+        assert_eq!(
+            url_of(r#"{"url":"https://x.test/s","queryParams":[{"key":"flag","value":""}]}"#),
+            "https://x.test/s?flag"
+        );
+        // Nothing to add → no stray `?`.
+        assert_eq!(url_of(r#"{"url":"https://x.test/s"}"#), "https://x.test/s");
+    }
+
+    #[test]
+    fn json_comments_are_stripped_outside_strings() {
+        let src = "{\n  // the user\n  \"url\": \"https://x.test/a//b\", /* inline */ \"n\": 1\n}";
+        let out = strip_json_comments(src);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON after stripping");
+        assert_eq!(v["url"], "https://x.test/a//b");
+        assert_eq!(v["n"], 1);
+        // Escaped quote inside a string doesn't end it early.
+        let tricky = r#"{"a":"say \"hi\" // not a comment"}"#;
+        assert_eq!(strip_json_comments(tricky), tricky);
+    }
+
+    #[test]
+    fn raw_body_types_get_matching_content_types() {
+        for (mode, want) in [
+            ("xml", "application/xml"),
+            ("html", "text/html; charset=utf-8"),
+            ("javascript", "application/javascript"),
+            ("text", "text/plain; charset=utf-8"),
+        ] {
+            let body = Body { mode: mode.into(), raw: "x".into(), ..Body::default() };
+            let (bytes, ct) = build_body(&body).unwrap();
+            assert_eq!(&bytes[..], b"x");
+            assert_eq!(ct.as_deref(), Some(want), "mode {mode}");
+        }
     }
 }

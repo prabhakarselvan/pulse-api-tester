@@ -32,6 +32,8 @@ async fn main() {
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
         mode: String::new(),
+        description: String::new(),
+        path_variables: vec![],
     };
 
     match net::execute(req).await {

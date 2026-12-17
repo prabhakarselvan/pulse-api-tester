@@ -178,6 +178,8 @@ pub async fn oauth2_token(
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
         mode: String::new(),
+        description: String::new(),
+        path_variables: vec![],
     };
 
     let resp = net::execute(token_req).await?;
@@ -375,6 +377,19 @@ pub fn set_active_env(state: State<'_, Db>, id: Option<String>) -> Result<(), St
     store::set_setting(&conn, "active_env_id", id.as_deref()).map_err(|e| e.to_string())
 }
 
+/// Global variables (independent of the active environment).
+#[tauri::command]
+pub fn get_globals(state: State<'_, Db>) -> Result<Vec<KeyValue>, String> {
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::get_globals(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_globals(state: State<'_, Db>, variables: Vec<KeyValue>) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
+    store::set_globals(&conn, &variables).map_err(|e| e.to_string())
+}
+
 // --- Collections -----------------------------------------------------------
 
 #[tauri::command]
@@ -483,6 +498,8 @@ pub async fn geo_lookup(ip: String) -> Result<String, String> {
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
         mode: String::new(),
+        description: String::new(),
+        path_variables: vec![],
     };
     let res = net::execute(req).await?;
     Ok(res.body)
@@ -511,6 +528,8 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
         client_cert_pem: String::new(),
         client_key_pem: String::new(),
         mode: String::new(),
+        description: String::new(),
+        path_variables: vec![],
     };
     let res = net::execute(req).await?;
     if res.status >= 400 {
@@ -631,6 +650,9 @@ pub(crate) fn substitute_request(req: &HttpRequest, vars: &HashMap<String, Strin
         kv.key = apply_vars(&kv.key, vars);
         kv.value = apply_vars(&kv.value, vars);
     }
+    for kv in r.path_variables.iter_mut() {
+        kv.value = apply_vars(&kv.value, vars);
+    }
     for kv in r.headers.iter_mut() {
         kv.key = apply_vars(&kv.key, vars);
         kv.value = apply_vars(&kv.value, vars);
@@ -700,6 +722,8 @@ mod tests {
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
             mode: String::new(),
+            description: String::new(),
+            path_variables: vec![],
         };
 
         let out = substitute_request(&req, &vars);
@@ -793,6 +817,8 @@ mod tests {
             client_cert_pem: String::new(),
             client_key_pem: String::new(),
             mode: String::new(),
+            description: String::new(),
+            path_variables: vec![],
         };
         let out = substitute_request(&req, &vars);
         assert_eq!(out.auth.aws_access_key, "AKIDEXAMPLE");
