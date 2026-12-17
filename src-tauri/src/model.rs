@@ -190,7 +190,150 @@ pub struct Auth {
     /// Optional STS session token.
     #[serde(default)]
     pub aws_session_token: String,
+    /// "header" (Authorization header) | "query" (presigned URL).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub aws_add_to: String,
+    /// Presigned URL lifetime in seconds (default 3600).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub aws_expires_secs: u32,
+
+    // --- OAuth 2.0 browser flows and token lifecycle ---
+    /// Authorization endpoint (authorization code / PKCE / implicit).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_url: String,
+    /// Loopback callback, e.g. http://localhost:8765/callback.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redirect_uri: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh_token: String,
+    /// When the access token expires, ms since the epoch (0 = unknown).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub expires_at: i64,
+    /// Refresh the token before a send once it has expired.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_refresh: bool,
+    /// PKCE: "S256" (default) | "plain".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code_challenge_method: String,
+
+    // --- Signature-based schemes (empty = not used) ---
+    #[serde(default, skip_serializing_if = "JwtAuth::is_empty")]
+    pub jwt: JwtAuth,
+    #[serde(default, skip_serializing_if = "OAuth1Auth::is_empty")]
+    pub oauth1: OAuth1Auth,
+    #[serde(default, skip_serializing_if = "HawkAuth::is_empty")]
+    pub hawk: HawkAuth,
+    #[serde(default, skip_serializing_if = "EdgeGridAuth::is_empty")]
+    pub edgegrid: EdgeGridAuth,
+    #[serde(default, skip_serializing_if = "AsapAuth::is_empty")]
+    pub asap: AsapAuth,
 }
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+macro_rules! empty_check {
+    ($t:ty) => {
+        impl $t {
+            pub fn is_empty(&self) -> bool {
+                *self == Self::default()
+            }
+        }
+    };
+}
+
+/// JWT Bearer: a token signed on every send. Empty strings mean defaults.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JwtAuth {
+    /// HS256/384/512, RS256/384/512, PS256/384/512, ES256/384, EdDSA.
+    pub algorithm: String,
+    /// The HMAC secret, or a PEM private key for RS/PS/ES/EdDSA.
+    pub secret: String,
+    pub secret_base64: bool,
+    /// Claims, as JSON.
+    pub payload: String,
+    /// Extra JWT header fields, as JSON (alg/typ are set for you).
+    pub headers: String,
+    /// "header" (default) | "query".
+    pub add_to: String,
+    /// Authorization header prefix (default "Bearer").
+    pub header_prefix: String,
+    /// Query parameter name when added to the URL (default "token").
+    pub query_param: String,
+}
+empty_check!(JwtAuth);
+
+/// OAuth 1.0a request signing (RFC 5849).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OAuth1Auth {
+    pub consumer_key: String,
+    pub consumer_secret: String,
+    pub token: String,
+    pub token_secret: String,
+    /// HMAC-SHA1 (default), HMAC-SHA256, HMAC-SHA512, RSA-SHA256, RSA-SHA512, PLAINTEXT.
+    pub signature_method: String,
+    /// PEM private key for the RSA methods.
+    pub private_key: String,
+    pub realm: String,
+    pub callback: String,
+    pub verifier: String,
+    /// "header" (default) | "query".
+    pub add_to: String,
+    /// Add oauth_body_hash for non-form bodies.
+    pub include_body_hash: bool,
+}
+empty_check!(OAuth1Auth);
+
+/// Hawk HTTP authentication.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HawkAuth {
+    pub id: String,
+    pub key: String,
+    /// "sha256" (default) | "sha1".
+    pub algorithm: String,
+    pub ext: String,
+    pub include_payload_hash: bool,
+}
+empty_check!(HawkAuth);
+
+/// Akamai EdgeGrid (EG1-HMAC-SHA256).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EdgeGridAuth {
+    pub client_token: String,
+    pub client_secret: String,
+    pub access_token: String,
+    /// Comma-separated request headers to include in the signature.
+    pub headers_to_sign: String,
+    /// Bytes of a POST body that are hashed (default 131072).
+    pub max_body: u32,
+}
+empty_check!(EdgeGridAuth);
+
+/// Atlassian ASAP (service-to-service JWT).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AsapAuth {
+    pub issuer: String,
+    pub subject: String,
+    pub audience: String,
+    pub key_id: String,
+    pub private_key: String,
+    /// RS256 (default), RS384/512, PS256/384/512, ES256/384.
+    pub algorithm: String,
+    /// Token lifetime in seconds (default 3600).
+    pub expiry_secs: u32,
+    /// Extra claims, as JSON.
+    pub claims: String,
+}
+empty_check!(AsapAuth);
 
 impl Default for Auth {
     fn default() -> Self {
@@ -216,6 +359,19 @@ impl Default for Auth {
             aws_region: String::new(),
             aws_service: String::new(),
             aws_session_token: String::new(),
+            aws_add_to: String::new(),
+            aws_expires_secs: 0,
+            auth_url: String::new(),
+            redirect_uri: String::new(),
+            refresh_token: String::new(),
+            expires_at: 0,
+            auto_refresh: false,
+            code_challenge_method: String::new(),
+            jwt: JwtAuth::default(),
+            oauth1: OAuth1Auth::default(),
+            hawk: HawkAuth::default(),
+            edgegrid: EdgeGridAuth::default(),
+            asap: AsapAuth::default(),
         }
     }
 }

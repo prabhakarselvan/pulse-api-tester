@@ -39,6 +39,11 @@ function authVal(arr: any, key: string): string {
   return "";
 }
 
+const authBool = (arr: any, key: string) => authVal(arr, key) === "true";
+
+/** Postman's hosted callback can't reach Pulse; use the loopback default. */
+const POSTMAN_CALLBACK = /oauth\.pstmn\.io|getpostman\.com/i;
+
 function mapAuth(a: any): Auth {
   const auth = defaultAuth();
   if (!a || !a.type || a.type === "noauth") return auth;
@@ -70,9 +75,18 @@ function mapAuth(a: any): Auth {
       auth.grantType =
         pmGrant === "password_credentials" || pmGrant === "password"
           ? "password"
-          : pmGrant.startsWith("authorization_code") || pmGrant === "implicit"
-            ? "authorization_code"
-            : "client_credentials";
+          : pmGrant === "authorization_code_with_pkce"
+            ? "authorization_code_pkce"
+            : pmGrant === "implicit"
+              ? "implicit"
+              : pmGrant.startsWith("authorization_code")
+                ? "authorization_code"
+                : "client_credentials";
+      auth.authUrl = authVal(a.oauth2, "authUrl");
+      const cb = authVal(a.oauth2, "redirect_uri");
+      if (cb && !POSTMAN_CALLBACK.test(cb)) auth.redirectUri = cb;
+      if (authVal(a.oauth2, "challengeAlgorithm") === "plain") auth.codeChallengeMethod = "plain";
+      auth.refreshToken = authVal(a.oauth2, "refreshToken");
       auth.tokenUrl = authVal(a.oauth2, "accessTokenUrl");
       auth.clientId = authVal(a.oauth2, "clientId");
       auth.clientSecret = authVal(a.oauth2, "clientSecret");
@@ -96,10 +110,77 @@ function mapAuth(a: any): Auth {
       auth.awsRegion = authVal(a.awsv4, "region");
       auth.awsService = authVal(a.awsv4, "service");
       auth.awsSessionToken = authVal(a.awsv4, "sessionToken");
+      if (authBool(a.awsv4, "addAuthDataToQuery")) auth.awsAddTo = "query";
+      break;
+    }
+    case "jwt": {
+      auth.kind = "jwt";
+      const alg = authVal(a.jwt, "algorithm") || "HS256";
+      auth.jwt = {
+        algorithm: alg,
+        secret: alg.startsWith("HS") ? authVal(a.jwt, "secret") : authVal(a.jwt, "privateKey"),
+        secretBase64: authBool(a.jwt, "isSecretBase64Encoded"),
+        payload: authVal(a.jwt, "payload"),
+        headers: authVal(a.jwt, "header"),
+        addTo: authVal(a.jwt, "addTokenTo") === "queryParam" ? "query" : "header",
+        headerPrefix: authVal(a.jwt, "headerPrefix"),
+        queryParam: authVal(a.jwt, "queryParamKey"),
+      };
+      break;
+    }
+    case "oauth1":
+      auth.kind = "oauth1";
+      auth.oauth1 = {
+        consumerKey: authVal(a.oauth1, "consumerKey"),
+        consumerSecret: authVal(a.oauth1, "consumerSecret"),
+        token: authVal(a.oauth1, "token"),
+        tokenSecret: authVal(a.oauth1, "tokenSecret"),
+        signatureMethod: authVal(a.oauth1, "signatureMethod") || "HMAC-SHA1",
+        privateKey: authVal(a.oauth1, "privateKey"),
+        realm: authVal(a.oauth1, "realm"),
+        callback: authVal(a.oauth1, "callback"),
+        verifier: authVal(a.oauth1, "verifier"),
+        // Postman defaults to the header; only an explicit false moves it.
+        addTo: authVal(a.oauth1, "addParamsToHeader") === "false" ? "query" : "header",
+        includeBodyHash: authBool(a.oauth1, "includeBodyHash"),
+      };
+      break;
+    case "hawk":
+      auth.kind = "hawk";
+      auth.hawk = {
+        id: authVal(a.hawk, "authId"),
+        key: authVal(a.hawk, "authKey"),
+        algorithm: authVal(a.hawk, "algorithm") === "sha1" ? "sha1" : "sha256",
+        ext: authVal(a.hawk, "extraData"),
+        includePayloadHash: authBool(a.hawk, "includePayloadHash"),
+      };
+      break;
+    case "edgegrid":
+      auth.kind = "edgegrid";
+      auth.edgegrid = {
+        accessToken: authVal(a.edgegrid, "accessToken"),
+        clientToken: authVal(a.edgegrid, "clientToken"),
+        clientSecret: authVal(a.edgegrid, "clientSecret"),
+        headersToSign: authVal(a.edgegrid, "headersToSign"),
+      };
+      break;
+    case "asap": {
+      auth.kind = "asap";
+      const exp = Number(authVal(a.asap, "expiry"));
+      auth.asap = {
+        algorithm: authVal(a.asap, "alg") || "RS256",
+        issuer: authVal(a.asap, "issuer"),
+        subject: authVal(a.asap, "subject"),
+        audience: authVal(a.asap, "audience"),
+        keyId: authVal(a.asap, "kid"),
+        privateKey: authVal(a.asap, "privateKey"),
+        expirySecs: Number.isFinite(exp) && exp > 0 ? Math.min(3600, exp) : 0,
+        claims: authVal(a.asap, "claims"),
+      };
       break;
     }
     default:
-      // oauth1 / hawk / ntlm / edgegrid aren't represented — leave "none".
+      // ntlm and other types aren't represented — leave "none".
       break;
   }
   return auth;

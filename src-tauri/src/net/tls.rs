@@ -154,7 +154,7 @@ fn parse_client_auth(cert_pem: &str, key_pem: &str) -> anyhow::Result<Option<Cli
 }
 
 /// Split PEM text into `(label, DER bytes)` pairs, e.g. ("CERTIFICATE", <der>).
-fn pem_blocks(pem: &str) -> Vec<(String, Vec<u8>)> {
+pub(crate) fn pem_blocks(pem: &str) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut lines = pem.lines();
     while let Some(line) = lines.next() {

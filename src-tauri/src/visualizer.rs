@@ -109,12 +109,16 @@ pub fn set_pdf_preview(base64: String) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// The page store is global; tests that fill or evict it run one at a time.
+    static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn req(path: &str) -> Request<Vec<u8>> {
         Request::builder().uri(format!("pulseviz://localhost/{path}")).body(Vec::new()).unwrap()
     }
 
     #[test]
     fn serves_stored_pages_with_their_own_csp_and_expires_old_ones() {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let id = put("<p>hi</p>".into()).unwrap();
         let r = respond(&req(&id));
         assert_eq!(r.status(), StatusCode::OK);
@@ -131,6 +135,7 @@ mod tests {
 
     #[test]
     fn pdf_previews_are_pdf_only_and_never_html() {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use base64::Engine as _;
         let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
         let id = set_pdf_preview(enc(b"%PDF-1.4 tiny")).unwrap();

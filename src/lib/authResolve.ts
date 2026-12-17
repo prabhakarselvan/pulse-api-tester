@@ -75,3 +75,21 @@ export function inheritedAuthSource(
   }
   return null;
 }
+
+/** Who owns the auth an "inherit" request ends up with: a folder (its id) or
+ *  the collection itself (folderId null). Null when nothing overrides. */
+export function inheritedAuthOwner(
+  collection: Collection | undefined,
+  itemId: string | undefined,
+): { folderId: string | null } | null {
+  if (!collection) return null;
+  if (itemId) {
+    const chain = folderChainTo(collection.items, itemId);
+    if (chain) {
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (overrides(chain[i].auth)) return { folderId: chain[i].id };
+      }
+    }
+  }
+  return overrides(collection.auth) ? { folderId: null } : null;
+}

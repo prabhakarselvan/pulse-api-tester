@@ -5,7 +5,7 @@
 //! resolver, certificate chain, cipher and negotiated protocol along the way.
 
 use crate::model::*;
-use crate::net::{dns, tls};
+use crate::net::{authsig, dns, tls};
 use anyhow::{anyhow, bail, Context};
 use base64::Engine;
 use bytes::Bytes;
@@ -1118,7 +1118,7 @@ pub(crate) fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
 
     // AWS SigV4 needs the method, URL and body — which apply_auth never sees —
     // so it's signed here where they're all in scope.
-    if req.auth.kind == "awsv4" && !req.auth.aws_access_key.is_empty() {
+    if req.auth.kind == "awsv4" && !req.auth.aws_access_key.is_empty() && req.auth.aws_add_to != "query" {
         let url = build_url(req)?;
         let host = match url.port() {
             Some(p) => format!("{}:{}", url.host_str().unwrap_or_default(), p),
@@ -1156,13 +1156,18 @@ pub(crate) fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
             region,
             service,
             amz_date: &amz_date,
+            content_sha256: service == "s3",
         });
         // Drop any prior signing headers so a re-send doesn't stack them.
         headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("authorization")
                 && !k.eq_ignore_ascii_case("x-amz-date")
                 && !k.eq_ignore_ascii_case("x-amz-security-token")
+                && !k.eq_ignore_ascii_case("x-amz-content-sha256")
         });
+        if let Some(h) = out.content_sha256.clone() {
+            headers.push(("x-amz-content-sha256".into(), h));
+        }
         headers.push(("X-Amz-Date".into(), out.amz_date));
         if let Some(tok) = out.security_token {
             headers.push(("X-Amz-Security-Token".into(), tok));
@@ -1170,7 +1175,111 @@ pub(crate) fn prepare_request(req: &HttpRequest) -> anyhow::Result<Prepared> {
         headers.push(("Authorization".into(), out.authorization));
     }
 
+    // JWT / ASAP / OAuth 1.0 / Hawk / EdgeGrid headers, over the final URL,
+    // method and body (query-string variants are added in build_url).
+    let set_authorization = |headers: &mut Vec<(String, String)>, value: String| {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        headers.push(("Authorization".into(), value));
+    };
+    match req.auth.kind.as_str() {
+        "jwt" if req.auth.jwt.add_to != "query" => {
+            let token = authsig::jwt_bearer(&req.auth.jwt)?;
+            let prefix = req.auth.jwt.header_prefix.trim();
+            set_authorization(&mut headers, format!("{} {token}", if prefix.is_empty() { "Bearer" } else { prefix }));
+        }
+        "asap" => {
+            let token = authsig::asap_token(&req.auth.asap)?;
+            set_authorization(&mut headers, format!("Bearer {token}"));
+        }
+        "oauth1" if req.auth.oauth1.add_to != "query" => {
+            let url = build_url(req)?;
+            let (form, is_form) = form_pairs(req);
+            let params = authsig::oauth1_params(&req.auth.oauth1, &method_of(req), &url, &form, &body, is_form)?;
+            set_authorization(&mut headers, authsig::oauth1_header(&req.auth.oauth1, &params));
+        }
+        "hawk" => {
+            let url = build_url(req)?;
+            let ct = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
+            set_authorization(&mut headers, authsig::hawk_header(&req.auth.hawk, &method_of(req), &url, &body, ct.as_deref())?);
+        }
+        "edgegrid" => {
+            let url = build_url(req)?;
+            let value = authsig::edgegrid_header(&req.auth.edgegrid, &method_of(req), &url, &headers, &body)?;
+            set_authorization(&mut headers, value);
+        }
+        _ => {}
+    }
+
     Ok(Prepared { headers, body })
+}
+
+fn method_of(req: &HttpRequest) -> String {
+    let m = req.method.trim().to_uppercase();
+    if m.is_empty() {
+        "GET".into()
+    } else {
+        m
+    }
+}
+
+/// The decoded fields of an x-www-form-urlencoded body (OAuth 1.0 signs them).
+fn form_pairs(req: &HttpRequest) -> (Vec<(String, String)>, bool) {
+    if req.body.mode != "form" {
+        return (Vec::new(), false);
+    }
+    let pairs = req
+        .body
+        .form
+        .iter()
+        .filter(|kv| kv.enabled && !kv.key.is_empty())
+        .map(|kv| (kv.key.clone(), kv.value.clone()))
+        .collect();
+    (pairs, true)
+}
+
+/// Auth that lives in the query string (JWT, OAuth 1.0, presigned SigV4),
+/// computed over the URL as built so far.
+fn auth_query_params(req: &HttpRequest, url: &Url) -> anyhow::Result<Vec<(String, String)>> {
+    let a = &req.auth;
+    match a.kind.as_str() {
+        "jwt" if a.jwt.add_to == "query" => {
+            let name = a.jwt.query_param.trim();
+            Ok(vec![(if name.is_empty() { "token" } else { name }.to_string(), authsig::jwt_bearer(&a.jwt)?)])
+        }
+        "oauth1" if a.oauth1.add_to == "query" => {
+            let (form, is_form) = form_pairs(req);
+            let body = if is_form || !a.oauth1.include_body_hash { Bytes::new() } else { build_body(&req.body)?.0 };
+            authsig::oauth1_params(&a.oauth1, &method_of(req), url, &form, &body, is_form)
+        }
+        "awsv4" if a.aws_add_to == "query" && !a.aws_access_key.trim().is_empty() => {
+            let host = match url.port() {
+                Some(p) => format!("{}:{}", url.host_str().unwrap_or_default(), p),
+                None => url.host_str().unwrap_or_default().to_string(),
+            };
+            let query_pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            let amz_date = crate::net::sigv4::amz_now();
+            let region = if a.aws_region.trim().is_empty() { "us-east-1" } else { a.aws_region.trim() };
+            let service = if a.aws_service.trim().is_empty() { "execute-api" } else { a.aws_service.trim() };
+            Ok(crate::net::sigv4::presign(
+                &crate::net::sigv4::SigV4Input {
+                    method: &method_of(req),
+                    host: &host,
+                    path: url.path(),
+                    query_pairs,
+                    body: b"",
+                    access_key: a.aws_access_key.trim(),
+                    secret_key: a.aws_secret_key.trim(),
+                    session_token: (!a.aws_session_token.trim().is_empty()).then_some(a.aws_session_token.trim()),
+                    region,
+                    service,
+                    amz_date: &amz_date,
+                    content_sha256: false,
+                },
+                if a.aws_expires_secs == 0 { 3600 } else { a.aws_expires_secs },
+            ))
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// The request URL with enabled query params (and a query-param API key)
@@ -1212,6 +1321,20 @@ pub(crate) fn build_url(req: &HttpRequest) -> anyhow::Result<Url> {
         let joined = match url.query() {
             Some(q) if !q.is_empty() => format!("{q}&{}", extra.join("&")),
             _ => extra.join("&"),
+        };
+        url.set_query(Some(&joined));
+    }
+    // Query-string auth signs the URL as built so far, then joins it.
+    let signed = auth_query_params(req, &url)?;
+    if !signed.is_empty() {
+        let tail = signed
+            .iter()
+            .map(|(k, v)| format!("{}={}", authsig::pct(k), authsig::pct(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let joined = match url.query() {
+            Some(q) if !q.is_empty() => format!("{q}&{tail}"),
+            _ => tail,
         };
         url.set_query(Some(&joined));
     }

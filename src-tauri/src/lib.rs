@@ -40,6 +40,8 @@ pub fn run() {
             commands::delete_cookie,
             commands::cookies_for_url,
             commands::get_ui_pref,
+            commands::open_external,
+            commands::oauth2_browser_authorize,
             commands::set_ui_pref,
             commands::default_request_headers,
             visualizer::set_visualization,

@@ -18,7 +18,8 @@ import { defaultRequest } from "./lib/samples";
 import { parsePostman } from "./lib/postman";
 import { looksLikeHar, looksLikeInsomnia, parseHar, parseInsomnia } from "./lib/importers";
 import { parseOpenApi } from "./lib/openapi";
-import { resolveRequestAuth } from "./lib/authResolve";
+import { inheritedAuthOwner, resolveRequestAuth } from "./lib/authResolve";
+import { refreshIfExpired } from "./lib/oauth";
 import {
   runScript,
   type CookieJarOp,
@@ -898,6 +899,43 @@ export const useStore = create<State>((set, get) => {
     visualizer: VisualizerOutput | null;
     skipped: boolean;
   }
+  const saveRefreshedToken = async (
+    request: HttpRequest,
+    inherited: boolean,
+    col: Collection | undefined,
+    itemId: string | undefined,
+    upd: Partial<Auth>,
+  ) => {
+    try {
+      if (!inherited) {
+        // The active tab's own OAuth 2.0 auth (same token) takes the new one.
+        const st = get();
+        if (st.request.auth.kind === "oauth2" && st.request.auth.refreshToken === request.auth.refreshToken) {
+          st.patch({ auth: { ...st.request.auth, ...upd } });
+        }
+        return;
+      }
+      if (!col) return;
+      const owner = inheritedAuthOwner(col, itemId);
+      if (!owner) return;
+      if (owner.folderId) {
+        const folder = (function find(items: CollectionItem[]): CollectionItem | undefined {
+          for (const it of items) {
+            if (it.id === owner.folderId) return it;
+            const hit = it.children?.length ? find(it.children) : undefined;
+            if (hit) return hit;
+          }
+          return undefined;
+        })(col.items);
+        if (folder?.auth) await get().updateCollectionItem(col.id, owner.folderId, { auth: { ...folder.auth, ...upd } });
+      } else if (col.auth) {
+        await get().updateCollection(col.id, { auth: { ...col.auth, ...upd } });
+      }
+    } catch {
+      /* the send still uses the refreshed token */
+    }
+  };
+
   const executeWithScripts = async (
     request: HttpRequest,
     opts: {
@@ -911,7 +949,8 @@ export const useStore = create<State>((set, get) => {
   ): Promise<ExecResult> => {
     let effective = structuredClone(request);
     // Collection/folder-inherited auth resolves before any script sees it.
-    if (effective.auth.kind === "inherit") effective = resolveRequestAuth(effective, opts.col, opts.itemId);
+    const inherited = effective.auth.kind === "inherit";
+    if (inherited) effective = resolveRequestAuth(effective, opts.col, opts.itemId);
     let scopes = opts.scopes;
     const tests: TestResult[] = [];
     const logs: LogLine[] = [];
@@ -919,6 +958,22 @@ export const useStore = create<State>((set, get) => {
     const execution: SandboxExecution = {};
     let visualizer: VisualizerOutput | null = null;
     const out: NewConsoleEntry[] = [];
+
+    // OAuth 2.0: renew an expired token first (auto-refresh), and keep the new
+    // one where the auth lives — this request, or the folder/collection it
+    // inherits from.
+    try {
+      const upd = await refreshIfExpired(effective.auth, flattenScopes(scopes));
+      if (upd) {
+        effective = { ...effective, auth: { ...effective.auth, ...upd } };
+        out.push({ kind: "log", level: "info", text: "OAuth 2.0 token refreshed", source: opts.name });
+        void saveRefreshedToken(request, inherited, opts.col, opts.itemId, upd);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      out.push({ kind: "log", level: "warn", text: msg, source: opts.name });
+      logs.push({ level: "warn", text: msg });
+    }
     const chain = scriptChain(opts.col, opts.itemId, effective, opts.name);
     // pm.sendRequest goes through the backend (no history), with the variables
     // as they stand when the script started.

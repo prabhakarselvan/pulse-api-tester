@@ -68,6 +68,8 @@ pub struct OAuthTokenResult {
     pub token_type: String,
     pub expires_in: Option<i64>,
     pub scope: String,
+    pub refresh_token: String,
+    pub id_token: String,
     pub status: u16,
     /// Present when the token endpoint returned an error (or no token).
     pub error: Option<String>,
@@ -86,6 +88,8 @@ pub struct OAuthTokenResult {
 pub async fn oauth2_token(
     auth: Auth,
     variables: Option<HashMap<String, String>>,
+    grant: Option<String>,
+    extra: Option<HashMap<String, String>>,
 ) -> Result<OAuthTokenResult, String> {
     // Resolve {{vars}} (and dynamic {{$…}} vars, even with no environment) in
     // the OAuth fields first.
@@ -103,23 +107,48 @@ pub async fn oauth2_token(
         return Err("OAuth2: token URL is empty".into());
     }
 
-    let grant = if a.grant_type.trim().is_empty() {
-        "client_credentials"
-    } else {
-        a.grant_type.trim()
+    // The caller can override the grant (refresh_token, or the code exchange
+    // after a browser authorization); PKCE is authorization_code on the wire.
+    let requested = grant.unwrap_or_else(|| a.grant_type.clone());
+    let grant = match requested.trim() {
+        "" => "client_credentials",
+        "authorization_code_pkce" => "authorization_code",
+        g => g,
     };
+    let extra = extra.unwrap_or_default();
 
     // Build the form body.
     let mut form: Vec<(String, String)> = vec![("grant_type".into(), grant.to_string())];
-    if !a.scope.trim().is_empty() {
-        form.push(("scope".into(), a.scope.trim().to_string()));
-    }
-    if !a.audience.trim().is_empty() {
-        form.push(("audience".into(), a.audience.trim().to_string()));
-    }
-    if grant == "password" {
-        form.push(("username".into(), a.username.clone()));
-        form.push(("password".into(), a.password.clone()));
+    match grant {
+        "authorization_code" => {
+            for k in ["code", "redirect_uri", "code_verifier"] {
+                if let Some(v) = extra.get(k).filter(|v| !v.is_empty()) {
+                    form.push((k.into(), v.clone()));
+                }
+            }
+        }
+        "refresh_token" => {
+            let rt = extra.get("refresh_token").cloned().unwrap_or_else(|| a.refresh_token.clone());
+            if rt.trim().is_empty() {
+                return Err("OAuth2: there is no refresh token to use".into());
+            }
+            form.push(("refresh_token".into(), rt));
+            if !a.scope.trim().is_empty() {
+                form.push(("scope".into(), a.scope.trim().to_string()));
+            }
+        }
+        _ => {
+            if !a.scope.trim().is_empty() {
+                form.push(("scope".into(), a.scope.trim().to_string()));
+            }
+            if !a.audience.trim().is_empty() {
+                form.push(("audience".into(), a.audience.trim().to_string()));
+            }
+            if grant == "password" {
+                form.push(("username".into(), a.username.clone()));
+                form.push(("password".into(), a.password.clone()));
+            }
+        }
     }
 
     let mut headers: Vec<KeyValue> = vec![
@@ -202,6 +231,8 @@ pub async fn oauth2_token(
             .to_string()
     };
     let access_token = get_str("access_token");
+    let refresh_token = get_str("refresh_token");
+    let id_token = get_str("id_token");
     let token_type = get_str("token_type");
     let expires_in = json.get("expires_in").and_then(|v| v.as_i64());
     let scope = get_str("scope");
@@ -233,6 +264,8 @@ pub async fn oauth2_token(
         token_type,
         expires_in,
         scope,
+        refresh_token,
+        id_token,
         status: resp.status,
         error,
         raw: resp.body,
@@ -445,6 +478,139 @@ pub fn get_active_env(state: State<'_, Db>) -> Result<Option<String>, String> {
 pub fn set_active_env(state: State<'_, Db>, id: Option<String>) -> Result<(), String> {
     let conn = state.0.lock().map_err(|_| "database lock poisoned".to_string())?;
     store::set_setting(&conn, "active_env_id", id.as_deref()).map_err(|e| e.to_string())
+}
+
+/// Is this a loopback callback Pulse can listen on? Returns (bind address, port, path).
+fn loopback_callback(redirect_uri: &str) -> Result<(&'static str, u16, String), String> {
+    let u = url::Url::parse(redirect_uri.trim())
+        .map_err(|e| format!("The callback URL isn't valid: {e}"))?;
+    let host = u.host_str().unwrap_or("");
+    let bind = match host {
+        "localhost" | "127.0.0.1" => "127.0.0.1",
+        "[::1]" | "::1" => "::1",
+        _ => {
+            return Err(
+                "To catch the browser redirect, the callback URL must be on this machine: \
+                 http://localhost:<port>/<path> or http://127.0.0.1:<port>/<path>."
+                    .into(),
+            )
+        }
+    };
+    if u.scheme() != "http" {
+        return Err("The callback URL must start with http:// (it never leaves this machine).".into());
+    }
+    let port = u
+        .port()
+        .ok_or("The callback URL needs a port, e.g. http://localhost:8765/callback.")?;
+    Ok((bind, port, u.path().to_string()))
+}
+
+const CALLBACK_DONE_HTML: &str = "<!doctype html><meta charset=utf-8><title>Pulse</title>\
+<body style=\"font:15px -apple-system,system-ui,sans-serif;margin:15vh auto;max-width:28rem;text-align:center;color:#334155\">\
+<h2 style=\"color:#4f46e5\">Pulse received the authorization</h2><p>You can close this tab and return to Pulse.</p></body>";
+
+/// Implicit grant: the token arrives in the URL fragment, which browsers never
+/// send to the server, so this page bounces it back as a query string.
+const CALLBACK_FRAGMENT_HTML: &str = "<!doctype html><meta charset=utf-8><title>Pulse</title>\
+<body style=\"font:15px -apple-system,system-ui,sans-serif;margin:15vh auto;max-width:28rem;text-align:center;color:#334155\">\
+<p id=m>Finishing sign-in…</p><script>if(location.hash.length>1){location.replace(location.pathname+'?'+location.hash.slice(1))}\
+else{document.getElementById('m').textContent='Waiting for the authorization server to redirect here.'}</script></body>";
+
+/// OAuth 2.0 in the browser (RFC 8252 loopback): listen on the callback URL,
+/// open the authorization page in the system browser, and return the query
+/// parameters the provider redirects back with (code, state, access_token…).
+/// The frontend checks `state` and exchanges the code.
+#[tauri::command]
+pub async fn oauth2_browser_authorize(
+    authorize_url: String,
+    redirect_uri: String,
+    timeout_secs: Option<u64>,
+) -> Result<HashMap<String, String>, String> {
+    let (bind, port, path) = loopback_callback(&redirect_uri)?;
+    let listener = tokio::net::TcpListener::bind((bind, port))
+        .await
+        .map_err(|e| format!("Couldn't listen on port {port} for the callback ({e}). Is another app using it?"))?;
+    open_external(authorize_url)?;
+    let wait = std::time::Duration::from_secs(timeout_secs.unwrap_or(300).clamp(10, 1800));
+    wait_for_callback(listener, &path, wait).await
+}
+
+/// Serve the loopback callback until the provider redirects back with
+/// parameters (other paths get 404; an empty query gets the fragment bounce).
+async fn wait_for_callback(
+    listener: tokio::net::TcpListener,
+    path: &str,
+    wait: std::time::Duration,
+) -> Result<HashMap<String, String>, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err("Timed out waiting for the browser to return to Pulse. Try again.".into());
+        }
+        let (mut sock, _) = tokio::time::timeout(left, listener.accept())
+            .await
+            .map_err(|_| "Timed out waiting for the browser to return to Pulse. Try again.".to_string())?
+            .map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 16 * 1024];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
+            .await
+            .unwrap_or(Ok(0))
+            .unwrap_or(0);
+        let head = String::from_utf8_lossy(&buf[..n]).to_string();
+        let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/").to_string();
+        let full = url::Url::parse(&format!("http://localhost{target}")).ok();
+        let reply = |status: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let Some(full) = full.filter(|f| f.path() == path) else {
+            let _ = sock.write_all(reply("404 Not Found", "Not found").as_bytes()).await;
+            continue;
+        };
+        let params: HashMap<String, String> = full.query_pairs().into_owned().collect();
+        if params.is_empty() {
+            let _ = sock.write_all(reply("200 OK", CALLBACK_FRAGMENT_HTML).as_bytes()).await;
+            continue;
+        }
+        let _ = sock.write_all(reply("200 OK", CALLBACK_DONE_HTML).as_bytes()).await;
+        let _ = sock.shutdown().await;
+        return Ok(params);
+    }
+}
+
+/// Open an http(s) or mailto link in the system's default handler (browser,
+/// mail app). Anything else is refused, so a crafted link can't launch a file
+/// or app.
+#[tauri::command]
+pub fn open_external(url: String) -> Result<(), String> {
+    let u = url.trim();
+    let parsed = url::Url::parse(u).map_err(|e| format!("Not a valid link: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
+        return Err(format!("Only web and mail links can be opened (got {}:).", parsed.scheme()));
+    }
+    // The canonical form has no spaces or control characters.
+    let target = parsed.as_str().to_string();
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(&target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't open the link: {e}"))
 }
 
 /// UI preferences live under their own `ui:` namespace so the frontend can't
@@ -800,6 +966,35 @@ pub(crate) fn substitute_request(req: &HttpRequest, vars: &HashMap<String, Strin
     r.auth.aws_region = apply_vars(&r.auth.aws_region, vars);
     r.auth.aws_service = apply_vars(&r.auth.aws_service, vars);
     r.auth.aws_session_token = apply_vars(&r.auth.aws_session_token, vars);
+    r.auth.auth_url = apply_vars(&r.auth.auth_url, vars);
+    r.auth.redirect_uri = apply_vars(&r.auth.redirect_uri, vars);
+    // Signature schemes: secrets, keys and claims can all use {{variables}}
+    // (substituted before the JWT payload/headers are parsed as JSON).
+    let a = &mut r.auth;
+    for f in [&mut a.jwt.secret, &mut a.jwt.payload, &mut a.jwt.headers, &mut a.jwt.header_prefix, &mut a.jwt.query_param] {
+        *f = apply_vars(f, vars);
+    }
+    for f in [
+        &mut a.oauth1.consumer_key,
+        &mut a.oauth1.consumer_secret,
+        &mut a.oauth1.token,
+        &mut a.oauth1.token_secret,
+        &mut a.oauth1.private_key,
+        &mut a.oauth1.realm,
+        &mut a.oauth1.callback,
+        &mut a.oauth1.verifier,
+    ] {
+        *f = apply_vars(f, vars);
+    }
+    for f in [&mut a.hawk.id, &mut a.hawk.key, &mut a.hawk.ext] {
+        *f = apply_vars(f, vars);
+    }
+    for f in [&mut a.edgegrid.client_token, &mut a.edgegrid.client_secret, &mut a.edgegrid.access_token, &mut a.edgegrid.headers_to_sign] {
+        *f = apply_vars(f, vars);
+    }
+    for f in [&mut a.asap.issuer, &mut a.asap.subject, &mut a.asap.audience, &mut a.asap.key_id, &mut a.asap.private_key, &mut a.asap.claims] {
+        *f = apply_vars(f, vars);
+    }
     r.proxy_url = apply_vars(&r.proxy_url, vars);
     r
 }
@@ -807,6 +1002,56 @@ pub(crate) fn substitute_request(req: &HttpRequest, vars: &HashMap<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_auth_fields_take_variables() {
+        let req: HttpRequest = serde_json::from_str(
+            r#"{"url":"https://x.test/a","auth":{"kind":"jwt","jwt":{"secret":"{{s}}","payload":"{\"sub\":\"{{who}}\",\"n\":{{n}}}"}}}"#,
+        )
+        .unwrap();
+        let mut vars = HashMap::new();
+        vars.insert("s".to_string(), "k3y".to_string());
+        vars.insert("who".to_string(), "ann".to_string());
+        vars.insert("n".to_string(), "7".to_string());
+        let r = substitute_request(&req, &vars);
+        assert_eq!((r.auth.jwt.secret.as_str(), r.auth.jwt.payload.as_str()), ("k3y", r#"{"sub":"ann","n":7}"#));
+        let headers = net::client::prepare_request(&r).unwrap().headers;
+        let auth = headers.iter().find(|(k, _)| k == "Authorization").unwrap().1.clone();
+        assert!(auth.starts_with("Bearer ey"), "{auth}");
+        let claims = auth.split('.').nth(1).unwrap();
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(claims).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), r#"{"n":7,"sub":"ann"}"#);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_callback_returns_the_redirect_parameters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let waiter = tokio::spawn(wait_for_callback(listener, "/cb", std::time::Duration::from_secs(10)));
+        let get = |target: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(get("/favicon.ico").await.starts_with("HTTP/1.1 404"));
+        assert!(get("/cb").await.contains("location.hash"), "fragment bounce page");
+        assert!(get("/cb?code=abc&state=xyz").await.contains("Pulse received the authorization"));
+        let params = waiter.await.unwrap().unwrap();
+        assert_eq!((params["code"].as_str(), params["state"].as_str()), ("abc", "xyz"));
+    }
+
+    #[test]
+    fn oauth_callback_must_be_a_loopback_http_url_with_a_port() {
+        assert_eq!(loopback_callback("http://localhost:8765/callback").unwrap(), ("127.0.0.1", 8765, "/callback".to_string()));
+        assert_eq!(loopback_callback("http://127.0.0.1:9000/").unwrap(), ("127.0.0.1", 9000, "/".to_string()));
+        assert!(loopback_callback("http://[::1]:9000/cb").is_ok());
+        for bad in ["https://localhost:8765/cb", "http://example.com:8765/cb", "http://localhost/cb", "nonsense"] {
+            assert!(loopback_callback(bad).is_err(), "{bad} must be rejected");
+        }
+    }
 
     #[test]
     fn ui_pref_keys_are_namespaced_and_validated() {

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openExternal } from "../lib/api";
 import { renderMarkdown } from "../lib/markdown";
 import { Segmented } from "./ui";
 
@@ -15,7 +15,7 @@ export function MarkdownView({ source, className }: { source: string; className?
         const a = (e.target as HTMLElement).closest("a[data-external]") as HTMLAnchorElement | null;
         if (!a) return;
         e.preventDefault();
-        void openUrl(a.getAttribute("href") ?? "").catch(() => {});
+        void openExternal(a.getAttribute("href") ?? "").catch(() => {});
       }}
     />
   );

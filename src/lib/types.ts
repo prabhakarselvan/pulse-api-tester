@@ -57,6 +57,11 @@ export type AuthKind =
   | "oauth2"
   | "digest"
   | "awsv4"
+  | "jwt"
+  | "oauth1"
+  | "hawk"
+  | "edgegrid"
+  | "asap"
   | "inherit";
 
 export interface Auth {
@@ -69,7 +74,7 @@ export interface Auth {
   apiKeyValue: string;
   apiKeyIn: "header" | "query";
   // --- OAuth 2.0 ---
-  grantType: "client_credentials" | "password" | "authorization_code";
+  grantType: "client_credentials" | "password" | "authorization_code" | "authorization_code_pkce" | "implicit";
   tokenUrl: string;
   clientId: string;
   clientSecret: string;
@@ -87,6 +92,74 @@ export interface Auth {
   awsRegion: string;
   awsService: string;
   awsSessionToken: string;
+  /** "header" (default) or "query" (presigned URL). */
+  awsAddTo?: "header" | "query" | "";
+  /** Presigned URL lifetime, seconds (default 3600). */
+  awsExpiresSecs?: number;
+  // --- OAuth 2.0 browser flows / token lifecycle ---
+  authUrl?: string;
+  /** Loopback callback, e.g. http://localhost:8765/callback. */
+  redirectUri?: string;
+  refreshToken?: string;
+  /** Access-token expiry, ms since the epoch (0 = unknown). */
+  expiresAt?: number;
+  autoRefresh?: boolean;
+  codeChallengeMethod?: "S256" | "plain" | "";
+  // --- Signature-based schemes ---
+  jwt?: JwtAuth;
+  oauth1?: OAuth1Auth;
+  hawk?: HawkAuth;
+  edgegrid?: EdgeGridAuth;
+  asap?: AsapAuth;
+}
+
+/** JWT Bearer, signed on every send. Empty fields mean defaults. */
+export interface JwtAuth {
+  algorithm?: string;
+  secret?: string;
+  secretBase64?: boolean;
+  payload?: string;
+  headers?: string;
+  addTo?: "header" | "query" | "";
+  headerPrefix?: string;
+  queryParam?: string;
+}
+export interface OAuth1Auth {
+  consumerKey?: string;
+  consumerSecret?: string;
+  token?: string;
+  tokenSecret?: string;
+  signatureMethod?: string;
+  privateKey?: string;
+  realm?: string;
+  callback?: string;
+  verifier?: string;
+  addTo?: "header" | "query" | "";
+  includeBodyHash?: boolean;
+}
+export interface HawkAuth {
+  id?: string;
+  key?: string;
+  algorithm?: "sha256" | "sha1" | "";
+  ext?: string;
+  includePayloadHash?: boolean;
+}
+export interface EdgeGridAuth {
+  clientToken?: string;
+  clientSecret?: string;
+  accessToken?: string;
+  headersToSign?: string;
+  maxBody?: number;
+}
+export interface AsapAuth {
+  issuer?: string;
+  subject?: string;
+  audience?: string;
+  keyId?: string;
+  privateKey?: string;
+  algorithm?: string;
+  expirySecs?: number;
+  claims?: string;
 }
 
 export interface HttpRequest {

@@ -91,7 +91,17 @@ export function authToPostman(a: Auth | undefined): object | undefined {
       return {
         type: "oauth2",
         oauth2: kvPairs({
-          grant_type: a.grantType === "password" ? "password_credentials" : a.grantType === "authorization_code" ? "authorization_code" : "client_credentials",
+          grant_type:
+            a.grantType === "password"
+              ? "password_credentials"
+              : a.grantType === "authorization_code_pkce"
+                ? "authorization_code_with_pkce"
+                : a.grantType === "authorization_code" || a.grantType === "implicit"
+                  ? a.grantType
+                  : "client_credentials",
+          authUrl: a.authUrl ?? "",
+          redirect_uri: a.redirectUri ?? "",
+          challengeAlgorithm: a.codeChallengeMethod === "plain" ? "plain" : "S256",
           accessTokenUrl: a.tokenUrl,
           clientId: a.clientId,
           clientSecret: a.clientSecret,
@@ -108,14 +118,96 @@ export function authToPostman(a: Auth | undefined): object | undefined {
     case "awsv4":
       return {
         type: "awsv4",
-        awsv4: kvPairs({
-          accessKey: a.awsAccessKey ?? "",
-          secretKey: a.awsSecretKey ?? "",
-          region: a.awsRegion ?? "",
-          service: a.awsService ?? "",
-          sessionToken: a.awsSessionToken ?? "",
+        awsv4: [
+          ...kvPairs({
+            accessKey: a.awsAccessKey ?? "",
+            secretKey: a.awsSecretKey ?? "",
+            region: a.awsRegion ?? "",
+            service: a.awsService ?? "",
+            sessionToken: a.awsSessionToken ?? "",
+          }),
+          { key: "addAuthDataToQuery", value: a.awsAddTo === "query", type: "boolean" },
+        ],
+      };
+    case "jwt": {
+      const j = a.jwt ?? {};
+      const alg = j.algorithm || "HS256";
+      return {
+        type: "jwt",
+        jwt: [
+          ...kvPairs({
+            algorithm: alg,
+            [alg.startsWith("HS") ? "secret" : "privateKey"]: j.secret ?? "",
+            payload: j.payload ?? "",
+            header: j.headers ?? "",
+            addTokenTo: j.addTo === "query" ? "queryParam" : "header",
+            headerPrefix: j.headerPrefix || "Bearer",
+            queryParamKey: j.queryParam || "token",
+          }),
+          { key: "isSecretBase64Encoded", value: !!j.secretBase64, type: "boolean" },
+        ],
+      };
+    }
+    case "oauth1": {
+      const o = a.oauth1 ?? {};
+      return {
+        type: "oauth1",
+        oauth1: [
+          ...kvPairs({
+            consumerKey: o.consumerKey ?? "",
+            consumerSecret: o.consumerSecret ?? "",
+            token: o.token ?? "",
+            tokenSecret: o.tokenSecret ?? "",
+            signatureMethod: o.signatureMethod || "HMAC-SHA1",
+            privateKey: o.privateKey ?? "",
+            realm: o.realm ?? "",
+            callback: o.callback ?? "",
+            verifier: o.verifier ?? "",
+            version: "1.0",
+          }),
+          { key: "addParamsToHeader", value: o.addTo !== "query", type: "boolean" },
+          { key: "includeBodyHash", value: !!o.includeBodyHash, type: "boolean" },
+        ],
+      };
+    }
+    case "hawk": {
+      const h = a.hawk ?? {};
+      return {
+        type: "hawk",
+        hawk: [
+          ...kvPairs({ authId: h.id ?? "", authKey: h.key ?? "", algorithm: h.algorithm || "sha256", extraData: h.ext ?? "" }),
+          { key: "includePayloadHash", value: !!h.includePayloadHash, type: "boolean" },
+        ],
+      };
+    }
+    case "edgegrid": {
+      const e = a.edgegrid ?? {};
+      return {
+        type: "edgegrid",
+        edgegrid: kvPairs({
+          accessToken: e.accessToken ?? "",
+          clientToken: e.clientToken ?? "",
+          clientSecret: e.clientSecret ?? "",
+          headersToSign: e.headersToSign ?? "",
         }),
       };
+    }
+    case "asap": {
+      const s = a.asap ?? {};
+      return {
+        type: "asap",
+        asap: kvPairs({
+          alg: s.algorithm || "RS256",
+          issuer: s.issuer ?? "",
+          subject: s.subject ?? "",
+          audience: s.audience ?? "",
+          kid: s.keyId ?? "",
+          privateKey: s.privateKey ?? "",
+          expiry: String(s.expirySecs || 3600),
+          claims: s.claims ?? "",
+        }),
+      };
+    }
     default:
       return undefined;
   }

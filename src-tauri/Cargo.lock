@@ -2715,6 +2715,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-native-certs",

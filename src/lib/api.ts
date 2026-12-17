@@ -21,14 +21,23 @@ export interface OAuthTokenResult {
   tokenType: string;
   expiresIn: number | null;
   scope: string;
+  refreshToken: string;
+  idToken: string;
   status: number;
   error: string | null;
   raw: string;
 }
 
 /** Fetch an OAuth 2.0 access token from the token endpoint configured in `auth`. */
-export const oauth2Token = (auth: Auth, variables?: Record<string, string>) =>
-  invoke<OAuthTokenResult>("oauth2_token", { auth, variables });
+export const oauth2Token = (
+  auth: Auth,
+  variables?: Record<string, string>,
+  grant?: string,
+  extra?: Record<string, string>,
+) => invoke<OAuthTokenResult>("oauth2_token", { auth, variables, grant: grant ?? null, extra: extra ?? null });
+/** Open the authorization page and wait for the loopback redirect (query params). */
+export const oauth2BrowserAuthorize = (authorizeUrl: string, redirectUri: string, timeoutSecs?: number) =>
+  invoke<Record<string, string>>("oauth2_browser_authorize", { authorizeUrl, redirectUri, timeoutSecs: timeoutSecs ?? null });
 
 export const sendRequest = (
   request: HttpRequest,
@@ -114,6 +123,8 @@ export const setCookie = (url: string, setCookie: string) => invoke<void>("set_c
 export const removeCookiesForUrl = (url: string, name?: string) =>
   invoke<number>("remove_cookies_for_url", { url, name: name ?? null });
 export const cookiesEnabled = () => invoke<boolean>("cookies_enabled");
+/** Open an http(s)/mailto link in the default browser / mail app. */
+export const openExternal = (url: string) => invoke<void>("open_external", { url });
 /** Small UI preferences kept in the app database (namespaced on the backend). */
 export const getUiPref = (key: string) => invoke<string | null>("get_ui_pref", { key });
 export const setUiPref = (key: string, value: string | null) => invoke<void>("set_ui_pref", { key, value });

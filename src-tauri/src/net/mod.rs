@@ -2,6 +2,7 @@
 //! request (DNS, TCP, TLS, TTFB, download) and captures resolver, certificate
 //! and protocol detail.
 
+pub mod authsig;
 pub mod client;
 pub mod cookies;
 pub mod digest;

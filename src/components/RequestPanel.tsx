@@ -5,7 +5,7 @@ import { paramsFromUrl, syncPathVariables, urlFromParams } from "../lib/urlParam
 import type { Auth, CollectionItem, KeyValue, SavedEnvironment } from "../lib/types";
 import { methodColor, type BodyLang } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
-import { oauth2Token } from "../lib/api";
+import { DEFAULT_REDIRECT, obtainToken, refreshIfExpired, tokenFields } from "../lib/oauth";
 import { inheritedAuthSource } from "../lib/authResolve";
 import { DYNAMIC_VARS, undefinedVars } from "../lib/vars";
 import { VarAutocomplete } from "./VarAutocomplete";
@@ -15,6 +15,7 @@ import { ScriptsTab } from "./ScriptsTab";
 import { AutoHeaders } from "./AutoHeaders";
 import { HeaderPresets } from "./HeaderPresets";
 import { DocsEditor } from "./Docs";
+import { AsapEditor, AwsPlacement, EdgeGridEditor, HawkEditor, JwtEditor, OAuth1Editor } from "./SignedAuthEditors";
 import {
   BodyPortal,
   Button,
@@ -555,21 +556,35 @@ export function AuthEditor({
 
   const [fetching, setFetching] = useState(false);
   const [tokenMsg, setTokenMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const browserGrant = auth.grantType === "authorization_code" || auth.grantType === "authorization_code_pkce" || auth.grantType === "implicit";
 
   const getToken = async () => {
+    setFetching(true);
+    setTokenMsg(browserGrant ? { text: "Finish signing in in your browser — Pulse is waiting (up to 5 minutes)…", ok: true } : null);
+    try {
+      const vars = useStore.getState().activeVars();
+      const t = await obtainToken(auth, vars);
+      setAuth(tokenFields(auth, t));
+      setTokenMsg({
+        text: `Token received${t.expiresIn ? ` · expires in ${formatDuration(t.expiresIn)}` : ""}${t.refreshToken ? " · refresh token saved" : ""}`,
+        ok: true,
+      });
+    } catch (e) {
+      setTokenMsg({ text: e instanceof Error ? e.message : String(e), ok: false });
+    } finally {
+      setFetching(false);
+    }
+  };
+
+  const refreshNow = async () => {
     setFetching(true);
     setTokenMsg(null);
     try {
       const vars = useStore.getState().activeVars();
-      const r = await oauth2Token(auth, vars);
-      if (r.accessToken) {
-        setAuth({ accessToken: r.accessToken });
-        setTokenMsg({
-          text: `Token received${r.expiresIn ? ` · expires in ${r.expiresIn}s` : ""}`,
-          ok: true,
-        });
-      } else {
-        setTokenMsg({ text: r.error || "No access token returned", ok: false });
+      const upd = await refreshIfExpired({ ...auth, autoRefresh: true, expiresAt: 1 }, vars);
+      if (upd) {
+        setAuth(upd);
+        setTokenMsg({ text: "Token refreshed", ok: true });
       }
     } catch (e) {
       setTokenMsg({ text: e instanceof Error ? e.message : String(e), ok: false });
@@ -591,8 +606,13 @@ export function AuthEditor({
           <option value="basic">Basic Auth</option>
           <option value="apikey">API Key</option>
           <option value="oauth2">OAuth 2.0</option>
+          <option value="oauth1">OAuth 1.0</option>
+          <option value="jwt">JWT Bearer</option>
           <option value="digest">Digest Auth</option>
           <option value="awsv4">AWS Signature</option>
+          <option value="hawk">Hawk Authentication</option>
+          <option value="edgegrid">Akamai EdgeGrid</option>
+          <option value="asap">ASAP (Atlassian)</option>
         </Select>
       </Field>
 
@@ -683,12 +703,19 @@ export function AuthEditor({
               className="font-mono"
             />
           </Field>
+          <AwsPlacement auth={auth} setAuth={setAuth} />
           <p className="text-xs text-slate-400 dark:text-slate-500">
-            Signs each request with AWS Signature v4 (host + x-amz-date). Region
-            defaults to us-east-1 and service to execute-api (API Gateway).
+            Signs each request with AWS Signature v4. Region defaults to us-east-1 and service to execute-api
+            (API Gateway); for S3 the payload hash header is added too. “URL (presigned)” puts the signature in
+            the query string instead.
           </p>
         </>
       )}
+      {auth.kind === "jwt" && <JwtEditor auth={auth} setAuth={setAuth} />}
+      {auth.kind === "asap" && <AsapEditor auth={auth} setAuth={setAuth} />}
+      {auth.kind === "oauth1" && <OAuth1Editor auth={auth} setAuth={setAuth} />}
+      {auth.kind === "hawk" && <HawkEditor auth={auth} setAuth={setAuth} />}
+      {auth.kind === "edgegrid" && <EdgeGridEditor auth={auth} setAuth={setAuth} />}
 
       {auth.kind === "apikey" && (
         <>
@@ -725,111 +752,137 @@ export function AuthEditor({
           <Field label="Grant type">
             <Select
               value={auth.grantType}
-              onChange={(e) =>
-                setAuth({ grantType: e.target.value as Auth["grantType"] })
-              }
+              onChange={(e) => setAuth({ grantType: e.target.value as Auth["grantType"] })}
             >
+              <option value="authorization_code_pkce">Authorization Code (with PKCE)</option>
+              <option value="authorization_code">Authorization Code</option>
               <option value="client_credentials">Client Credentials</option>
               <option value="password">Password Credentials</option>
-              <option value="authorization_code">Authorization Code</option>
+              <option value="implicit">Implicit</option>
             </Select>
           </Field>
-          <Field label="Access Token URL">
-            <TextInput
-              value={auth.tokenUrl}
-              onChange={(e) => setAuth({ tokenUrl: e.target.value })}
-              placeholder="https://id.example.com/oauth/token"
-              className="font-mono"
-            />
-          </Field>
+          {browserGrant && (
+            <Field label="Auth URL">
+              <TextInput
+                value={auth.authUrl ?? ""}
+                onChange={(e) => setAuth({ authUrl: e.target.value })}
+                placeholder="https://id.example.com/oauth/authorize"
+                className="font-mono"
+              />
+            </Field>
+          )}
+          {auth.grantType !== "implicit" && (
+            <Field label="Access Token URL">
+              <TextInput
+                value={auth.tokenUrl}
+                onChange={(e) => setAuth({ tokenUrl: e.target.value })}
+                placeholder="https://id.example.com/oauth/token"
+                className="font-mono"
+              />
+            </Field>
+          )}
+          {browserGrant && (
+            <>
+              <Field label="Callback URL">
+                <TextInput
+                  value={auth.redirectUri ?? ""}
+                  onChange={(e) => setAuth({ redirectUri: e.target.value })}
+                  placeholder={DEFAULT_REDIRECT}
+                  className="font-mono"
+                />
+              </Field>
+              <p className="-mt-1 pl-[6.75rem] text-[11px] leading-snug text-slate-400">
+                Register this exact URL as a redirect URI with your provider. Pulse listens on it (on this machine only)
+                while you sign in in your browser.
+              </p>
+            </>
+          )}
           <Field label="Client ID">
-            <TextInput
-              value={auth.clientId}
-              onChange={(e) => setAuth({ clientId: e.target.value })}
-            />
+            <TextInput value={auth.clientId} onChange={(e) => setAuth({ clientId: e.target.value })} />
           </Field>
-          <Field label="Client Secret">
-            <TextInput
-              type="password"
-              value={auth.clientSecret}
-              onChange={(e) => setAuth({ clientSecret: e.target.value })}
-            />
-          </Field>
+          {auth.grantType !== "implicit" && (
+            <Field label="Client Secret">
+              <TextInput
+                type="password"
+                value={auth.clientSecret}
+                onChange={(e) => setAuth({ clientSecret: e.target.value })}
+                placeholder={auth.grantType === "authorization_code_pkce" ? "optional for public clients" : undefined}
+              />
+            </Field>
+          )}
           {auth.grantType === "password" && (
             <>
               <Field label="Username">
-                <TextInput
-                  value={auth.username}
-                  onChange={(e) => setAuth({ username: e.target.value })}
-                />
+                <TextInput value={auth.username} onChange={(e) => setAuth({ username: e.target.value })} />
               </Field>
               <Field label="Password">
-                <TextInput
-                  type="password"
-                  value={auth.password}
-                  onChange={(e) => setAuth({ password: e.target.value })}
-                />
+                <TextInput type="password" value={auth.password} onChange={(e) => setAuth({ password: e.target.value })} />
               </Field>
             </>
           )}
           <Field label="Scope">
-            <TextInput
-              value={auth.scope}
-              onChange={(e) => setAuth({ scope: e.target.value })}
-              placeholder="read write (space-separated)"
-            />
+            <TextInput value={auth.scope} onChange={(e) => setAuth({ scope: e.target.value })} placeholder="read write (space-separated)" />
           </Field>
           <Field label="Audience">
-            <TextInput
-              value={auth.audience}
-              onChange={(e) => setAuth({ audience: e.target.value })}
-              placeholder="optional (Auth0 etc.)"
-            />
+            <TextInput value={auth.audience} onChange={(e) => setAuth({ audience: e.target.value })} placeholder="optional (Auth0 etc.)" />
           </Field>
-          <Field label="Client auth">
-            <Select
-              value={auth.clientAuth}
-              onChange={(e) =>
-                setAuth({ clientAuth: e.target.value as "body" | "basic" })
-              }
-            >
-              <option value="body">Send in body</option>
-              <option value="basic">Send as Basic auth header</option>
-            </Select>
-          </Field>
-          {auth.grantType === "authorization_code" && (
-            <p className="text-xs text-amber-500">
-              Authorization Code needs a browser redirect to obtain a code. Paste a
-              token directly into the field below for now, or use Client Credentials /
-              Password which fetch automatically.
-            </p>
-          )}
-          <Field label="Access Token">
-            <TextInput
-              value={auth.accessToken}
-              onChange={(e) => setAuth({ accessToken: e.target.value })}
-              placeholder="fetched token — applied on send"
-              className="font-mono"
-            />
-          </Field>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="primary"
-              onClick={getToken}
-              disabled={fetching || auth.grantType === "authorization_code"}
-            >
-              {fetching && <Spinner />} Get New Access Token
-            </Button>
-            {tokenMsg && (
-              <span
-                className={cx(
-                  "text-[11px]",
-                  tokenMsg.ok ? "text-emerald-500" : "text-rose-500",
-                )}
+          {auth.grantType === "authorization_code_pkce" && (
+            <Field label="Code challenge">
+              <Select
+                value={auth.codeChallengeMethod === "plain" ? "plain" : "S256"}
+                onChange={(e) => setAuth({ codeChallengeMethod: e.target.value as "S256" | "plain" })}
               >
-                {tokenMsg.text}
-              </span>
+                <option value="S256">SHA-256 (S256)</option>
+                <option value="plain">Plain</option>
+              </Select>
+            </Field>
+          )}
+          {auth.grantType !== "implicit" && (
+            <Field label="Client auth">
+              <Select value={auth.clientAuth} onChange={(e) => setAuth({ clientAuth: e.target.value as "body" | "basic" })}>
+                <option value="body">Send in body</option>
+                <option value="basic">Send as Basic auth header</option>
+              </Select>
+            </Field>
+          )}
+          <Field label="Header prefix">
+            <TextInput value={auth.tokenPrefix} onChange={(e) => setAuth({ tokenPrefix: e.target.value })} placeholder="Bearer" className="w-32" />
+          </Field>
+          <div className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-white/[0.07]">
+            <Field label="Access Token">
+              <TextInput
+                value={auth.accessToken}
+                onChange={(e) => setAuth({ accessToken: e.target.value, expiresAt: 0 })}
+                placeholder="Get a token below, or paste one — applied on send"
+                className="font-mono"
+              />
+            </Field>
+            {(auth.expiresAt ?? 0) > 0 && auth.accessToken && <TokenExpiry expiresAt={auth.expiresAt!} />}
+            {auth.refreshToken && (
+              <div className="flex flex-wrap items-center gap-3 pl-[6.75rem] text-[11px] text-slate-500">
+                <span>Refresh token saved</span>
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={!!auth.autoRefresh}
+                    onChange={(e) => setAuth({ autoRefresh: e.target.checked })}
+                    className="h-3.5 w-3.5 cursor-pointer accent-indigo-500"
+                  />
+                  Refresh automatically when it expires
+                </label>
+                <button onClick={refreshNow} disabled={fetching} className="text-indigo-500 hover:underline disabled:opacity-50">
+                  Refresh now
+                </button>
+              </div>
             )}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="primary" onClick={getToken} disabled={fetching}>
+                {fetching && <Spinner />} {browserGrant ? "Get New Access Token (opens browser)" : "Get New Access Token"}
+              </Button>
+              {tokenMsg && (
+                <span className={cx("text-[11px]", tokenMsg.ok ? "text-emerald-500" : "text-rose-500")}>{tokenMsg.text}</span>
+              )}
+            </div>
           </div>
         </>
       )}
@@ -839,6 +892,27 @@ export function AuthEditor({
           This request will be sent without authentication.
         </p>
       )}
+    </div>
+  );
+}
+
+function formatDuration(secs: number): string {
+  if (secs < 90) return `${Math.round(secs)} s`;
+  if (secs < 5400) return `${Math.round(secs / 60)} min`;
+  return `${Math.round(secs / 3600)} h`;
+}
+
+/** "Expires in 54 min" / "Expired 3 min ago", ticking every 30 s. */
+function TokenExpiry({ expiresAt }: { expiresAt: number }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+  const left = (expiresAt - now) / 1000;
+  return (
+    <div className={cx("pl-[6.75rem] text-[11px]", left > 60 ? "text-slate-500" : left > 0 ? "text-amber-500" : "text-rose-500")}>
+      {left > 0 ? `Expires in ${formatDuration(left)}` : `Expired ${formatDuration(-left)} ago`}
     </div>
   );
 }

@@ -76,9 +76,19 @@ function authHeader(req: HttpRequest): { name: string; note: string } | null {
     case "digest":
       return { name: "Authorization", note: "Digest, after the server's challenge" };
     case "awsv4":
-      return { name: "Authorization", note: "AWS Signature v4 (plus X-Amz-Date)" };
+      return a.awsAddTo === "query" ? null : { name: "Authorization", note: "AWS Signature v4 (plus X-Amz-Date)" };
     case "apikey":
       return a.apiKeyIn === "header" && a.apiKeyName.trim() ? { name: a.apiKeyName.trim(), note: "API key from the Auth tab" } : null;
+    case "jwt":
+      return a.jwt?.addTo === "query" ? null : { name: "Authorization", note: "JWT signed on every send" };
+    case "asap":
+      return { name: "Authorization", note: "ASAP token signed on every send" };
+    case "oauth1":
+      return a.oauth1?.addTo === "query" ? null : { name: "Authorization", note: "OAuth 1.0 signature, per send" };
+    case "hawk":
+      return { name: "Authorization", note: "Hawk MAC, per send" };
+    case "edgegrid":
+      return { name: "Authorization", note: "EdgeGrid signature, per send" };
     case "inherit":
       return { name: "Authorization", note: "inherited from the collection or folder, if set" };
     default:

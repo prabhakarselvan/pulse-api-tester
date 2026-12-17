@@ -50,6 +50,8 @@ hickory-resolver = "0.24"
 # Certificate parsing
 x509-parser = "0.16"
 sha2 = "0.10"
+# Already compiled for rustls; used directly for JWT/OAuth1/Hawk/EdgeGrid signing.
+ring = "0.17.14"
 
 # Body decompression
 flate2 = "1"

@@ -37,6 +37,8 @@ function authRefs(into: Set<string>, auth: Auth) {
     case "oauth2":
       pushRefs(
         into,
+        auth.authUrl,
+        auth.redirectUri,
         auth.tokenUrl,
         auth.clientId,
         auth.clientSecret,
@@ -56,6 +58,31 @@ function authRefs(into: Set<string>, auth: Auth) {
         auth.awsService,
         auth.awsSessionToken,
       );
+      break;
+    case "jwt":
+      pushRefs(into, auth.jwt?.secret, auth.jwt?.payload, auth.jwt?.headers);
+      break;
+    case "asap":
+      pushRefs(into, auth.asap?.issuer, auth.asap?.subject, auth.asap?.audience, auth.asap?.keyId, auth.asap?.privateKey, auth.asap?.claims);
+      break;
+    case "oauth1":
+      pushRefs(
+        into,
+        auth.oauth1?.consumerKey,
+        auth.oauth1?.consumerSecret,
+        auth.oauth1?.token,
+        auth.oauth1?.tokenSecret,
+        auth.oauth1?.privateKey,
+        auth.oauth1?.realm,
+        auth.oauth1?.callback,
+        auth.oauth1?.verifier,
+      );
+      break;
+    case "hawk":
+      pushRefs(into, auth.hawk?.id, auth.hawk?.key, auth.hawk?.ext);
+      break;
+    case "edgegrid":
+      pushRefs(into, auth.edgegrid?.clientToken, auth.edgegrid?.clientSecret, auth.edgegrid?.accessToken);
       break;
     // "none" / "inherit": nothing of our own to resolve here.
   }

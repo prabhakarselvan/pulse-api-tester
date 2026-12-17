@@ -45,6 +45,9 @@ export const defaultAuth = (): Auth => ({
   awsRegion: "",
   awsService: "",
   awsSessionToken: "",
+  redirectUri: "http://localhost:8765/callback",
+  autoRefresh: true,
+  codeChallengeMethod: "S256",
 });
 
 export function defaultRequest(): HttpRequest {
