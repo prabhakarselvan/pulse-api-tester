@@ -28,7 +28,7 @@ export function Sidebar() {
           options={tabs}
           value={sidebarTab}
           onChange={setSidebarTab}
-          className="w-full [&>button]:flex-1 [&>button]:justify-center [&>button]:px-2"
+          className="w-full [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5 [&>button]:text-[11px]"
         />
       </div>
       <div className={cx("px-2 pb-2", sidebarTab === "monitors" && "hidden")}>

@@ -113,7 +113,7 @@ export function ResponsePanel() {
     <div className="flex h-full flex-col">
       {response && <StatusBar res={response} />}
       <div className="overflow-x-auto px-3 py-2">
-        <Segmented options={tabs} value={responseTab} onChange={setResponseTab} />
+        <Segmented options={tabs} value={responseTab} onChange={setResponseTab} compact />
       </div>
       <div className="min-h-0 flex-1 fade-in">{content()}</div>
     </div>

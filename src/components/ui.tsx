@@ -286,16 +286,20 @@ export function Segmented<T extends string>({
   value,
   onChange,
   className,
+  compact = false,
 }: {
   options: SegOption<T>[];
   value: T;
   onChange: (v: T) => void;
   className?: string;
+  /** Tighter padding, for rows with many options. */
+  compact?: boolean;
 }) {
   return (
     <div
       className={cx(
-        "no-drag inline-flex rounded-lg bg-slate-100 p-0.5 dark:bg-white/[0.04]",
+        // Never wider than its row: scrolls sideways instead of overflowing.
+        "no-drag inline-flex max-w-full overflow-x-auto rounded-lg bg-slate-100 p-0.5 dark:bg-white/[0.04]",
         className,
       )}
     >
@@ -304,7 +308,8 @@ export function Segmented<T extends string>({
           key={o.value}
           onClick={() => onChange(o.value)}
           className={cx(
-            "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition",
+            "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md py-1 text-xs font-medium transition",
+            compact ? "px-2" : "px-3",
             value === o.value
               ? "bg-white text-slate-900 shadow-sm dark:bg-white/10 dark:text-white"
               : "text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200",

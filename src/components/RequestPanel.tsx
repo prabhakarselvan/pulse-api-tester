@@ -208,7 +208,7 @@ export function RequestPanel() {
       </div>
 
       {/* Protocol mode */}
-      <Segmented options={modeOptions} value={requestMode} onChange={setRequestMode} />
+      <Segmented options={modeOptions} value={requestMode} onChange={setRequestMode} compact />
 
       {/* Method + URL + Send/Connect */}
       <div className="flex items-stretch gap-2">
@@ -372,7 +372,7 @@ export function RequestPanel() {
 
       {/* Builder tabs + request options */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Segmented options={tabs} value={tab} onChange={setBuilderTab} />
+        <Segmented options={tabs} value={tab} onChange={setBuilderTab} compact />
         {isGrpc ? <GrpcOptions /> : <RequestOptions />}
       </div>
 
