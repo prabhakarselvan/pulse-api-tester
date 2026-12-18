@@ -5,6 +5,7 @@ import { Sidebar } from "./components/Sidebar";
 import { RequestPanel } from "./components/RequestPanel";
 import { ResponsePanel } from "./components/ResponsePanel";
 import { RealtimePanel } from "./components/RealtimePanel";
+import { McpPanel } from "./components/McpPanel";
 import { RunnerModal } from "./components/RunnerModal";
 import { TabBar } from "./components/TabBar";
 import { ConsolePanel } from "./components/ConsolePanel";
@@ -60,6 +61,10 @@ export default function App() {
         e.preventDefault();
         if (s.requestMode === "http") {
           s.send();
+        } else if (s.requestMode === "mcp") {
+          const live = s.mcp.ownerTabId === s.activeTabId && (s.mcp.status === "open" || s.mcp.status === "connecting");
+          if (live) void s.mcpDisconnect();
+          else window.dispatchEvent(new CustomEvent("pulse:mcp-connect"));
         } else {
           const owned = s.rt.ownerTabId === s.activeTabId;
           const live = owned && (s.rt.status === "open" || s.rt.status === "connecting");
@@ -181,7 +186,7 @@ export default function App() {
             )}
           />
           <div className="min-h-0 min-w-0 flex-1">
-            {requestMode === "http" ? <ResponsePanel /> : <RealtimePanel />}
+            {requestMode === "http" ? <ResponsePanel /> : requestMode === "mcp" ? <McpPanel /> : <RealtimePanel />}
           </div>
           </div>
           {consoleOpen && <ConsolePanel />}

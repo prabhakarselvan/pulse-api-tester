@@ -189,6 +189,15 @@ export const listTrash = () => invoke<TrashEntry[]>("list_trash");
 export const getTrash = (id: string) => invoke<TrashEntry>("get_trash", { id });
 /** Delete one entry for good, or empty the trash (no id). */
 export const deleteTrash = (id?: string) => invoke<number>("delete_trash", { id: id ?? null });
+export type McpEvent =
+  | { kind: "message"; direction: "sent" | "received"; text: string }
+  | { kind: "log"; stream: string; text: string }
+  | { kind: "closed"; reason: string };
+/** Connect to an MCP server and run the initialize handshake. */
+export const mcpConnect = (request: HttpRequest, variables: Record<string, string>, transport: "http" | "stdio", env: KeyValue[], onEvent: Channel<McpEvent>) =>
+  invoke<{ id: string; server: Record<string, unknown> }>("mcp_connect", { request, variables: injectDynamicVars(request, variables), transport, env, onEvent });
+export const mcpRequest = (id: string, method: string, params?: unknown) => invoke<unknown>("mcp_request", { id, method, params: params ?? null });
+export const mcpClose = (id: string) => invoke<void>("mcp_close", { id });
 /** A system notification (macOS Notification Center). */
 export const notify = (title: string, body: string) => invoke<void>("notify", { title, body });
 /** Small UI preferences kept in the app database (namespaced on the backend). */

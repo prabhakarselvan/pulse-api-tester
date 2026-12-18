@@ -23,7 +23,7 @@ pub fn now_millis() -> i64 {
 }
 
 /// A toggleable key/value pair used for query params and headers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyValue {
     #[serde(default = "default_true")]
@@ -449,6 +449,26 @@ pub struct HttpRequest {
     /// Socket.IO connection options (mode "socketio").
     #[serde(default, skip_serializing_if = "SocketIoOptions::is_default")]
     pub socket_io: SocketIoOptions,
+    /// MCP connection options (mode "mcp").
+    #[serde(default, skip_serializing_if = "McpOptions::is_default")]
+    pub mcp: McpOptions,
+}
+
+/// How an MCP request connects: over HTTP (the URL) or stdio (the URL field
+/// holds the command line).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpOptions {
+    /// "" / "http" or "stdio".
+    pub transport: String,
+    /// Environment variables for a stdio server.
+    pub env: Vec<KeyValue>,
+}
+
+impl McpOptions {
+    pub fn is_default(&self) -> bool {
+        *self == McpOptions::default()
+    }
 }
 
 /// How a Socket.IO request connects (Postman's Socket.IO request settings).

@@ -180,9 +180,11 @@ export interface HttpRequest {
   clientKeyPem: string;
   /** Request kind, saved with the request so WebSocket/SSE requests reopen in
    *  the right mode. Absent or "" means HTTP. */
-  mode?: "http" | "ws" | "sse" | "socketio" | "";
+  mode?: "http" | "ws" | "sse" | "socketio" | "mcp" | "";
   /** How a Socket.IO request connects. */
   socketIo?: SocketIoOptions;
+  /** How an MCP request connects ("http": url is the endpoint; "stdio": url is the command line). */
+  mcp?: { transport?: "http" | "stdio" | ""; env?: KeyValue[] };
   /** Markdown notes about this request. */
   description?: string;
   /** Values for `:name` path segments in the URL. */

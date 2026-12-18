@@ -242,6 +242,7 @@ pub async fn oauth2_token(
         disable_cookie_jar: false,
         http_version: String::new(),
         socket_io: Default::default(),
+        mcp: Default::default(),
     };
 
     let resp = net::execute(token_req).await?;
@@ -918,6 +919,7 @@ pub async fn geo_lookup(ip: String) -> Result<String, String> {
         disable_cookie_jar: false,
         http_version: String::new(),
         socket_io: Default::default(),
+        mcp: Default::default(),
     };
     let res = net::execute(req).await?;
     Ok(res.body)
@@ -955,6 +957,7 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
         disable_cookie_jar: false,
         http_version: String::new(),
         socket_io: Default::default(),
+        mcp: Default::default(),
     };
     let res = net::execute(req).await?;
     if res.status >= 400 {
@@ -1249,6 +1252,7 @@ mod tests {
             disable_cookie_jar: false,
             http_version: String::new(),
             socket_io: Default::default(),
+            mcp: Default::default(),
         };
 
         let out = substitute_request(&req, &vars);
@@ -1355,6 +1359,7 @@ mod tests {
             disable_cookie_jar: false,
             http_version: String::new(),
             socket_io: Default::default(),
+            mcp: Default::default(),
         };
         let out = substitute_request(&req, &vars);
         assert_eq!(out.auth.aws_access_key, "AKIDEXAMPLE");

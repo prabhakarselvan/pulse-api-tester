@@ -5,6 +5,7 @@ import { paramsFromUrl, syncPathVariables, urlFromParams } from "../lib/urlParam
 import type { Auth, CollectionItem, KeyValue, SavedEnvironment } from "../lib/types";
 import { methodColor, type BodyLang } from "../lib/format";
 import { GENERATORS, parseCurl } from "../lib/codegen";
+import { useMcpConnect } from "./McpPanel";
 import { DEFAULT_REDIRECT, obtainToken, refreshIfExpired, tokenFields } from "../lib/oauth";
 import { inheritedAuthSource } from "../lib/authResolve";
 import { DYNAMIC_VARS, undefinedVars } from "../lib/vars";
@@ -90,10 +91,26 @@ export function RequestPanel() {
     { value: "ws", label: "WebSocket" },
     { value: "sse", label: "SSE" },
     { value: "socketio", label: "Socket.IO" },
+    { value: "mcp", label: "MCP" },
   ];
+
+  const isMcp = requestMode === "mcp";
+  const mcpStdio = isMcp && request.mcp?.transport === "stdio";
+  const mcpStatus = useStore((s) => (s.mcp.ownerTabId === s.activeTabId ? s.mcp.status : "idle"));
+  const mcpDisconnect = useStore((s) => s.mcpDisconnect);
+  const mcpLive = mcpStatus === "open" || mcpStatus === "connecting";
+  const { connect: mcpConnect, dialog: mcpDialog } = useMcpConnect();
+  const mcpConnectRef = useRef(mcpConnect);
+  mcpConnectRef.current = mcpConnect;
+  useEffect(() => {
+    const go = () => void mcpConnectRef.current();
+    window.addEventListener("pulse:mcp-connect", go);
+    return () => window.removeEventListener("pulse:mcp-connect", go);
+  }, []);
 
   const primaryAction = () => {
     if (isHttp) return send();
+    if (isMcp) return mcpLive ? void mcpDisconnect() : void mcpConnect();
     return rtLive ? rtDisconnect() : rtConnect();
   };
 
@@ -102,7 +119,9 @@ export function RequestPanel() {
 
   const tabs: SegOption<BuilderTab>[] = [
     { value: "params", label: "Params", badge: enabledParams || undefined },
-    { value: "headers", label: "Headers", badge: enabledHeaders || undefined },
+    mcpStdio
+      ? { value: "headers", label: "Env", badge: (request.mcp?.env ?? []).filter((e) => e.enabled && e.key).length || undefined }
+      : { value: "headers", label: "Headers", badge: enabledHeaders || undefined },
     {
       value: "auth",
       label: "Auth",
@@ -167,7 +186,20 @@ export function RequestPanel() {
         <div className="flex flex-1 items-stretch overflow-hidden rounded-lg border border-slate-200 bg-white focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:border-white/10 dark:bg-white/[0.03]">
           {/* HTTP and SSE choose a method (many event streams are POST);
               a WebSocket handshake is always GET, so it shows a label. */}
-          {requestMode !== "ws" && requestMode !== "socketio" && (
+          {isMcp && (
+            <select
+              value={mcpStdio ? "stdio" : "http"}
+              onChange={(e) => patch({ mcp: { ...request.mcp, transport: e.target.value as "http" | "stdio" } })}
+              disabled={mcpLive}
+              aria-label="MCP transport"
+              title="HTTP: a Streamable HTTP endpoint. STDIO: a local program Pulse starts."
+              className="no-drag border-r border-slate-200 bg-transparent px-2 text-xs font-bold uppercase text-indigo-500 outline-none dark:border-white/10"
+            >
+              <option value="http">HTTP</option>
+              <option value="stdio">STDIO</option>
+            </select>
+          )}
+          {requestMode !== "ws" && requestMode !== "socketio" && !isMcp && (
             <MethodPicker
               value={request.method}
               onChange={(method) => patch({ method })}
@@ -206,7 +238,11 @@ export function RequestPanel() {
             placeholder={
               requestMode === "ws"
                 ? "wss://echo.websocket.org"
-                : requestMode === "socketio"
+                : isMcp
+                  ? mcpStdio
+                    ? "npx -y @modelcontextprotocol/server-everything"
+                    : "https://mcp.example.com/mcp"
+                  : requestMode === "socketio"
                   ? "http://localhost:3000 (add /namespace to join one)"
                   : requestMode === "sse"
                   ? "https://api.example.com/events"
@@ -217,7 +253,23 @@ export function RequestPanel() {
             ariaLabel="Request URL"
           />
         </div>
-        {isHttp ? (
+        {isMcp ? (
+          <Button variant={mcpLive ? "subtle" : "primary"} onClick={() => primaryAction()} className="px-5">
+            {mcpStatus === "connecting" ? (
+              <>
+                <Spinner className="h-4 w-4" /> Connecting
+              </>
+            ) : mcpLive ? (
+              <>
+                <Radio size={15} /> Disconnect
+              </>
+            ) : (
+              <>
+                <Radio size={15} /> Connect
+              </>
+            )}
+          </Button>
+        ) : isHttp ? (
           <Button variant="primary" onClick={() => send()} disabled={loading} className="px-5">
             {loading ? (
               <Spinner className="h-4 w-4" />
@@ -250,6 +302,7 @@ export function RequestPanel() {
         )}
       </div>
 
+      {mcpDialog}
       {(curlNote || notice) && (
         <div role="status" className="-mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
           {curlNote ?? notice}
@@ -287,7 +340,23 @@ export function RequestPanel() {
             )}
           </div>
         )}
-        {builderTab === "headers" && (
+        {builderTab === "headers" && mcpStdio && (
+          <div className="space-y-2">
+            <p className="text-[11px] text-slate-400">
+              Environment variables for the server process (API keys, config). <code>{"{{variables}}"}</code> work here. Set PATH if
+              Pulse can't find the program.
+            </p>
+            <KeyValueEditor
+              items={request.mcp?.env ?? []}
+              onChange={(env) => patch({ mcp: { ...request.mcp, env } })}
+              keyPlaceholder="NAME"
+              valuePlaceholder="value"
+              bulkEdit
+              varSuggestions={varSuggestions}
+            />
+          </div>
+        )}
+        {builderTab === "headers" && !mcpStdio && (
           <div>
             <AutoHeaders />
             <KeyValueEditor

@@ -6,6 +6,7 @@ pub mod net;
 mod store;
 mod visualizer;
 mod mock;
+mod mcp;
 
 use std::sync::Mutex;
 use store::Db;
@@ -51,6 +52,9 @@ pub fn run() {
             commands::list_trash,
             commands::get_trash,
             commands::delete_trash,
+            mcp::mcp_connect,
+            mcp::mcp_request,
+            mcp::mcp_close,
             mock::mock_start,
             mock::mock_stop,
             mock::mock_status,

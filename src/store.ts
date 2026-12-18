@@ -14,6 +14,7 @@ import type {
   Timings,
 } from "./lib/types";
 import type { StreamEvent } from "./lib/api";
+import type { McpPrompt, McpResource, McpTool } from "./lib/mcp";
 import { defaultRequest } from "./lib/samples";
 import { parsePostman } from "./lib/postman";
 import { looksLikeHar, looksLikeInsomnia, parseHar, parseInsomnia } from "./lib/importers";
@@ -91,7 +92,28 @@ export type ResponseTab =
 export type BodyView = "pretty" | "raw" | "preview" | "tree";
 
 /** Protocol the request builder is driving. */
-export type RequestMode = "http" | "ws" | "sse" | "socketio";
+export type RequestMode = "http" | "ws" | "sse" | "socketio" | "mcp";
+
+export interface McpLogEntry {
+  id: number;
+  at: number;
+  direction: "sent" | "received" | "stderr" | "info" | "error";
+  text: string;
+}
+
+/** The (single) MCP session. */
+export interface McpState {
+  status: "idle" | "connecting" | "open" | "closed" | "error";
+  connId: string | null;
+  /** initialize result: serverInfo, capabilities, protocolVersion, instructions */
+  server: Record<string, unknown> | null;
+  tools: McpTool[];
+  resources: McpResource[];
+  prompts: McpPrompt[];
+  log: McpLogEntry[];
+  error: string | null;
+  ownerTabId: string | null;
+}
 /** Modes that hold a live connection (WebSocket transport or SSE). */
 export const isRealtimeMode = (m: RequestMode) => m !== "http";
 
@@ -398,6 +420,15 @@ interface State {
   rtSend: (text: string, binary?: boolean) => Promise<void>;
   rtDisconnect: () => Promise<void>;
   rtClear: () => void;
+
+  mcp: McpState;
+  mcpConnect: () => Promise<void>;
+  mcpDisconnect: () => Promise<void>;
+  /** One JSON-RPC request on the open session (errors are thrown). */
+  mcpCall: (method: string, params?: unknown) => Promise<unknown>;
+  /** Re-list tools, resources and prompts. */
+  mcpRefresh: () => Promise<void>;
+  mcpClearLog: () => void;
   setRequestMode: (m: RequestMode) => void;
 
   // Request editing.
@@ -574,6 +605,13 @@ const freshRt = (): RealtimeState => ({
   ownerTabId: null,
 });
 const RT_MSG_CAP = 500;
+let mcpEpoch = 0;
+let mcpSeq = 0;
+const freshMcp = (): McpState => ({ status: "idle", connId: null, server: null, tools: [], resources: [], prompts: [], log: [], error: null, ownerTabId: null });
+function mcpAppend(log: McpLogEntry[], direction: McpLogEntry["direction"], text: string): McpLogEntry[] {
+  const next = [...log, { id: ++mcpSeq, at: Date.now(), direction, text }];
+  return next.length > RT_MSG_CAP ? next.slice(next.length - RT_MSG_CAP) : next;
+}
 function appendMsg(
   list: RtMessage[],
   direction: RtMessage["direction"],
@@ -1006,11 +1044,12 @@ export const useStore = create<State>((set, get) => {
   }
   // The request's kind, as stored with it (absent/"" = HTTP).
   const modeOf = (r: HttpRequest): RequestMode =>
-    r.mode === "ws" || r.mode === "sse" || r.mode === "socketio" ? r.mode : "http";
+    r.mode === "ws" || r.mode === "sse" || r.mode === "socketio" || r.mode === "mcp" ? r.mode : "http";
   // Replacing the active tab's request ends any realtime connection that tab
   // owns, so a live socket never appears to belong to a different request.
   const dropOwnedRealtime = () => {
-    const { rt, activeTabId } = get();
+    const { rt, mcp, activeTabId } = get();
+    if (mcp.connId && mcp.ownerTabId === activeTabId) void get().mcpDisconnect();
     if (rt.connId && rt.ownerTabId === activeTabId) void get().rtDisconnect();
   };
 
@@ -1568,6 +1607,87 @@ export const useStore = create<State>((set, get) => {
     ownerTabId: null,
   },
 
+  mcp: freshMcp(),
+  mcpClearLog: () => set((s) => ({ mcp: { ...s.mcp, log: [] } })),
+  mcpConnect: async () => {
+    await get().mcpDisconnect();
+    let request = get().request;
+    if (!request.url.trim()) {
+      set({ mcp: { ...freshMcp(), status: "error", error: request.mcp?.transport === "stdio" ? "Enter the command that starts the server." : "Enter the server's URL.", ownerTabId: get().activeTabId } });
+      return;
+    }
+    if (request.auth.kind === "inherit") {
+      const src = get().collectionSource;
+      const col = src ? get().collections.find((c) => c.id === src.collectionId) : undefined;
+      request = resolveRequestAuth(structuredClone(request), col, src?.itemId);
+    }
+    const transport = request.mcp?.transport === "stdio" ? "stdio" : "http";
+    const my = ++mcpEpoch;
+    set({ mcp: { ...freshMcp(), status: "connecting", ownerTabId: get().activeTabId, log: mcpAppend([], "info", `Connecting to ${request.url.trim()}…`) } });
+    const channel = new api.Channel<api.McpEvent>();
+    channel.onmessage = (ev) => {
+      if (my !== mcpEpoch) return;
+      set((s) => {
+        if (ev.kind === "message") return { mcp: { ...s.mcp, log: mcpAppend(s.mcp.log, ev.direction, ev.text) } };
+        if (ev.kind === "log") return { mcp: { ...s.mcp, log: mcpAppend(s.mcp.log, ev.stream === "stderr" ? "stderr" : "info", ev.text) } };
+        return { mcp: { ...s.mcp, status: s.mcp.status === "error" ? "error" : "closed", connId: null, log: mcpAppend(s.mcp.log, "info", ev.reason) } };
+      });
+    };
+    try {
+      const r = await api.mcpConnect(request, get().activeVars(), transport, request.mcp?.env ?? [], channel);
+      if (my !== mcpEpoch) {
+        void api.mcpClose(r.id).catch(() => {});
+        return;
+      }
+      set((s) => ({ mcp: { ...s.mcp, status: "open", connId: r.id, server: r.server } }));
+      await get().mcpRefresh();
+    } catch (e) {
+      if (my === mcpEpoch) set((s) => ({ mcp: { ...s.mcp, status: "error", error: String(e), log: mcpAppend(s.mcp.log, "error", String(e)) } }));
+    }
+  },
+  mcpDisconnect: async () => {
+    const { mcp } = get();
+    mcpEpoch++;
+    if (!mcp.connId) {
+      if (mcp.status === "connecting") set((s) => ({ mcp: { ...s.mcp, status: "closed" } }));
+      return;
+    }
+    const id = mcp.connId;
+    set((s) => ({ mcp: { ...s.mcp, status: "closed", connId: null, log: mcpAppend(s.mcp.log, "info", "Disconnected") } }));
+    await api.mcpClose(id).catch(() => {});
+  },
+  mcpCall: async (method, params) => {
+    const { mcp } = get();
+    if (mcp.status !== "open" || !mcp.connId) throw new Error("Not connected.");
+    try {
+      return await api.mcpRequest(mcp.connId, method, params);
+    } catch (e) {
+      set((s) => ({ mcp: { ...s.mcp, log: mcpAppend(s.mcp.log, "error", `${method}: ${String(e)}`) } }));
+      throw e instanceof Error ? e : new Error(String(e));
+    }
+  },
+  mcpRefresh: async () => {
+    const caps = (get().mcp.server?.capabilities ?? {}) as Record<string, unknown>;
+    // Follow nextCursor pages (up to 20) for each list.
+    const all = async <T,>(method: string, key: string): Promise<T[]> => {
+      const out: T[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page++) {
+        const r = (await get().mcpCall(method, cursor ? { cursor } : {})) as Record<string, unknown>;
+        out.push(...((r?.[key] as T[]) ?? []));
+        cursor = typeof r?.nextCursor === "string" && r.nextCursor ? r.nextCursor : undefined;
+        if (!cursor) break;
+      }
+      return out;
+    };
+    const [tools, resources, prompts] = await Promise.all([
+      caps.tools ? all<McpTool>("tools/list", "tools").catch(() => []) : Promise.resolve([]),
+      caps.resources ? all<McpResource>("resources/list", "resources").catch(() => []) : Promise.resolve([]),
+      caps.prompts ? all<McpPrompt>("prompts/list", "prompts").catch(() => []) : Promise.resolve([]),
+    ]);
+    set((s) => ({ mcp: { ...s.mcp, tools, resources, prompts } }));
+  },
+
   sidebarTab: "history",
 
   setRequest: (r) => {
@@ -1769,7 +1889,7 @@ export const useStore = create<State>((set, get) => {
             // Older tabs kept params outside the URL; mirror them into it.
             req = normalizeUrlParams(req);
             const mode: RequestMode =
-              d.requestMode === "ws" || d.requestMode === "sse" || d.requestMode === "socketio" ? d.requestMode : "http";
+              d.requestMode === "ws" || d.requestMode === "sse" || d.requestMode === "socketio" || d.requestMode === "mcp" ? d.requestMode : "http";
             req.mode = mode;
             // Restore the collection link only if it's well-formed.
             const cs = d.collectionSource;
@@ -2585,6 +2705,7 @@ export const useStore = create<State>((set, get) => {
   setRequestMode: (m) => {
     // Switching protocol tears down any live realtime connection.
     if (m !== get().requestMode && get().rt.connId) get().rtDisconnect();
+    if (m !== get().requestMode && get().mcp.connId) void get().mcpDisconnect();
     // Mirror the mode onto the request itself so Save/collections store it and
     // a saved WebSocket/SSE request reopens in the same mode.
     get().updateTab(get().activeTabId, {

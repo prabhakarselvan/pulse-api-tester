@@ -12,7 +12,7 @@ const IDLE_RT = {
   open: null,
 };
 
-const PROTOCOL_LABEL: Record<RequestMode, string> = { http: "HTTP", ws: "WebSocket", sse: "SSE", socketio: "Socket.IO" };
+const PROTOCOL_LABEL: Record<RequestMode, string> = { http: "HTTP", ws: "WebSocket", sse: "SSE", socketio: "Socket.IO", mcp: "MCP" };
 
 /** Ack ids this session sent, so an ACK can name its event. */
 const pendingAcks = new Map<number, string>();
