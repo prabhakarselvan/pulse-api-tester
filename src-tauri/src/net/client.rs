@@ -281,6 +281,11 @@ async fn perform_single(
     let request_size_bytes = estimate_request_size(url, method, headers, body.len());
     let req_body = body.clone();
 
+    // --- HTTP over a Unix domain socket (curl's --unix-socket) -------------
+    if !req.unix_socket.trim().is_empty() {
+        return perform_unix(url, method, headers, body, req, &scheme, request_size_bytes, timeout).await;
+    }
+
     // --- Fast path: reuse a live, pooled keep-alive connection -------------
     if want_reuse {
         let key = pool_key(&scheme, &host, port, req, &proxy, cert_pem);
@@ -488,6 +493,56 @@ async fn perform_single(
         result.h2_rx_total = rx_total;
     }
     Ok(result)
+}
+
+/// Send over a Unix domain socket: the URL still names the path and Host
+/// (e.g. http://localhost/v1.43/containers/json); DNS, TCP, TLS, proxy and
+/// pooling don't apply.
+#[allow(clippy::too_many_arguments)]
+async fn perform_unix(
+    url: &Url,
+    method: &str,
+    headers: &[(String, String)],
+    body: Bytes,
+    req: &HttpRequest,
+    scheme: &str,
+    request_size_bytes: u64,
+    timeout: Duration,
+) -> anyhow::Result<SingleResult> {
+    let path = req.unix_socket.trim();
+    if scheme == "https" {
+        bail!("Use an http:// URL with a Unix socket (TLS over a socket file isn't supported).");
+    }
+    #[cfg(unix)]
+    {
+        let started = Instant::now();
+        let sock = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path))
+            .await
+            .map_err(|_| anyhow!("connecting to the Unix socket {path} timed out"))?
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => anyhow!("There's no socket at {path}. Is the service running?"),
+                std::io::ErrorKind::PermissionDenied => anyhow!("Permission denied for {path}."),
+                std::io::ErrorKind::ConnectionRefused => anyhow!("Nothing is listening on {path}."),
+                _ => anyhow!("connecting to the Unix socket {path}: {e}"),
+            })?;
+        let connect_ms = ms(started.elapsed());
+        let mut sender = establish(TokioIo::new(sock), false).await.context("HTTP handshake failed")?;
+        let hyper_req = build_hyper_request(url, method, headers, body.clone(), false)?;
+        let (parts, bytes, ttfb, dl) = send_on_sender(&mut sender, hyper_req).await?;
+        let ver = http_version_string(false, &parts.version);
+        let raw_request = build_raw_request(url, method, headers, &body, &ver);
+        let raw_response_head = build_raw_response_head(&ver, &parts);
+        let label = format!("unix:{path}");
+        let connection = Connection { local_addr: None, remote_addr: Some(label.clone()), http_version: ver };
+        let timings = Timings { dns_ms: 0.0, tcp_ms: connect_ms, tls_ms: 0.0, ttfb_ms: ttfb, download_ms: dl, total_ms: 0.0 };
+        let dns = DnsInfo { used_address: Some(label), ..Default::default() };
+        Ok(finalize_single(parts, bytes, timings, dns, None, connection, request_size_bytes, scheme.to_string(), raw_request, raw_response_head))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (url, method, headers, body, request_size_bytes, timeout);
+        bail!("Unix sockets aren't available on this system ({path}).")
+    }
 }
 
 /// Parse `parts` + body into a `SingleResult`, shared by the fresh and the
@@ -1996,6 +2051,39 @@ mod tests {
         addr
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_over_a_unix_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("pulse-uds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let line = head.lines().next().unwrap_or("").to_string();
+            let host = head.lines().find(|l| l.to_ascii_lowercase().starts_with("host:")).unwrap_or("").to_string();
+            let body = format!("{line} | {host}");
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        });
+        let mut req: HttpRequest = serde_json::from_str(r#"{"url":"http://localhost/v1.43/containers/json?all=1"}"#).unwrap();
+        req.unix_socket = path.to_string_lossy().to_string();
+        let res = execute(req.clone()).await.expect("unix socket request");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body, "GET /v1.43/containers/json?all=1 HTTP/1.1 | host: localhost");
+        assert!(res.network.connection.remote_addr.unwrap_or_default().starts_with("unix:"));
+        req.unix_socket = dir.join("missing.sock").to_string_lossy().to_string();
+        let err = execute(req.clone()).await.unwrap_err();
+        assert!(err.contains("There's no socket at") && err.contains("missing.sock"), "{err}");
+        req.url = "https://localhost/".into();
+        assert!(execute(req).await.unwrap_err().contains("Use an http:// URL"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proxied_requests_let_the_proxy_resolve_the_host() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2170,6 +2258,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            unix_socket: String::new(),
         };
         let url = build_url(&req).unwrap();
         assert_eq!(url.scheme(), "https");
@@ -2215,6 +2304,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            unix_socket: String::new(),
         };
         let url = build_url(&req).unwrap();
         let q = url.query().unwrap();
@@ -2299,6 +2389,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            unix_socket: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
@@ -2351,6 +2442,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            unix_socket: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared

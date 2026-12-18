@@ -143,7 +143,7 @@ export function RequestPanel() {
       value: "network",
       label: "Network",
       badge:
-        request.proxyUrl.trim() || request.clientCertPem.trim() ? "•" : undefined,
+        request.proxyUrl.trim() || request.clientCertPem.trim() || request.unixSocket?.trim() ? "•" : undefined,
     },
     { value: "docs", label: "Docs", badge: request.description?.trim() ? "•" : undefined },
   ];
@@ -572,6 +572,22 @@ function NetworkOptions() {
           Tunnels every request through the proxy via HTTP <code>CONNECT</code>.
           Optional <code>user:pass@</code> adds Proxy-Authorization. (SOCKS is not
           supported.)
+        </p>
+      </div>
+
+      {/* Unix socket */}
+      <div className="space-y-1.5">
+        <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">Unix socket</div>
+        <TextInput
+          value={request.unixSocket ?? ""}
+          onChange={(e) => patch({ unixSocket: e.target.value })}
+          placeholder="/var/run/docker.sock"
+          aria-label="Unix socket path"
+          className="font-mono"
+        />
+        <p className="text-[11px] text-slate-400 dark:text-slate-500">
+          Sends the request over a socket file instead of the network, like curl's <code>--unix-socket</code> — e.g. the Docker
+          API with the URL <code>http://localhost/v1.43/containers/json</code>. The URL still sets the path and Host.
         </p>
       </div>
 

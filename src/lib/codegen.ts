@@ -165,6 +165,7 @@ export function toCurl(req: HttpRequest): string {
   const lines = [`curl -X ${req.method} ${sq(fullUrl(req))}`];
   if (req.followRedirects) lines[0] = `curl -L -X ${req.method} ${sq(fullUrl(req))}`;
   if (!req.verifyTls) lines[0] += " -k";
+  if (req.unixSocket?.trim()) lines[0] += ` --unix-socket ${sq(req.unixSocket.trim())}`;
   // Digest is a challenge-response, so cURL computes it itself from --digest -u.
   if (req.auth.kind === "digest") {
     lines.push(`  --digest -u ${sq(`${req.auth.username}:${req.auth.password}`)}`);

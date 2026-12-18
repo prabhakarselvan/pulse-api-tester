@@ -185,6 +185,8 @@ export interface HttpRequest {
   mqtt?: { clientId?: string; keepAliveSecs?: number; persistentSession?: boolean; subscriptions?: { topic: string; qos: number }[] };
   /** How a Socket.IO request connects. */
   socketIo?: SocketIoOptions;
+  /** Send over this Unix domain socket instead of TCP (curl's --unix-socket). */
+  unixSocket?: string;
   /** How an MCP request connects ("http": url is the endpoint; "stdio": url is the command line). */
   mcp?: { transport?: "http" | "stdio" | ""; env?: KeyValue[] };
   /** Markdown notes about this request. */

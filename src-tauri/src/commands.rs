@@ -244,6 +244,7 @@ pub async fn oauth2_token(
         socket_io: Default::default(),
         mcp: Default::default(),
         mqtt: Default::default(),
+        unix_socket: String::new(),
     };
 
     let resp = net::execute(token_req).await?;
@@ -922,6 +923,7 @@ pub async fn geo_lookup(ip: String) -> Result<String, String> {
         socket_io: Default::default(),
         mcp: Default::default(),
         mqtt: Default::default(),
+        unix_socket: String::new(),
     };
     let res = net::execute(req).await?;
     Ok(res.body)
@@ -961,6 +963,7 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
         socket_io: Default::default(),
         mcp: Default::default(),
         mqtt: Default::default(),
+        unix_socket: String::new(),
     };
     let res = net::execute(req).await?;
     if res.status >= 400 {
@@ -1086,6 +1089,7 @@ pub(crate) fn substitute_request(req: &HttpRequest, vars: &HashMap<String, Strin
     for kv in r.path_variables.iter_mut() {
         kv.value = apply_vars(&kv.value, vars);
     }
+    r.unix_socket = apply_vars(&r.unix_socket, vars);
     r.socket_io.namespace = apply_vars(&r.socket_io.namespace, vars);
     r.socket_io.path = apply_vars(&r.socket_io.path, vars);
     r.socket_io.auth = apply_vars(&r.socket_io.auth, vars);
@@ -1257,6 +1261,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            unix_socket: String::new(),
         };
 
         let out = substitute_request(&req, &vars);
@@ -1365,6 +1370,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            unix_socket: String::new(),
         };
         let out = substitute_request(&req, &vars);
         assert_eq!(out.auth.aws_access_key, "AKIDEXAMPLE");

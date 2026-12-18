@@ -452,6 +452,9 @@ pub struct HttpRequest {
     /// MCP connection options (mode "mcp").
     #[serde(default, skip_serializing_if = "McpOptions::is_default")]
     pub mcp: McpOptions,
+    /// Send over this Unix domain socket instead of TCP (curl's --unix-socket).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unix_socket: String,
     /// MQTT connection options (mode "mqtt").
     #[serde(default, skip_serializing_if = "MqttOptions::is_default")]
     pub mqtt: MqttOptions,
