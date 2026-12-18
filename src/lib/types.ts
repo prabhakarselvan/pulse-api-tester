@@ -180,7 +180,9 @@ export interface HttpRequest {
   clientKeyPem: string;
   /** Request kind, saved with the request so WebSocket/SSE requests reopen in
    *  the right mode. Absent or "" means HTTP. */
-  mode?: "http" | "ws" | "sse" | "socketio" | "mcp" | "";
+  mode?: "http" | "ws" | "sse" | "socketio" | "mcp" | "mqtt" | "";
+  /** MQTT settings: client id, keep-alive, persistent session, subscriptions. */
+  mqtt?: { clientId?: string; keepAliveSecs?: number; persistentSession?: boolean; subscriptions?: { topic: string; qos: number }[] };
   /** How a Socket.IO request connects. */
   socketIo?: SocketIoOptions;
   /** How an MCP request connects ("http": url is the endpoint; "stdio": url is the command line). */

@@ -91,6 +91,7 @@ export function RequestPanel() {
     { value: "ws", label: "WebSocket" },
     { value: "sse", label: "SSE" },
     { value: "socketio", label: "Socket.IO" },
+    { value: "mqtt", label: "MQTT" },
     { value: "mcp", label: "MCP" },
   ];
 
@@ -199,16 +200,16 @@ export function RequestPanel() {
               <option value="stdio">STDIO</option>
             </select>
           )}
-          {requestMode !== "ws" && requestMode !== "socketio" && !isMcp && (
+          {requestMode !== "ws" && requestMode !== "socketio" && requestMode !== "mqtt" && !isMcp && (
             <MethodPicker
               value={request.method}
               onChange={(method) => patch({ method })}
               title={requestMode === "sse" ? "Method for the event-stream request" : undefined}
             />
           )}
-          {(requestMode === "ws" || requestMode === "socketio") && (
+          {(requestMode === "ws" || requestMode === "socketio" || requestMode === "mqtt") && (
             <span className="flex items-center border-r border-slate-200 px-3 text-xs font-bold uppercase text-indigo-500 dark:border-white/10">
-              {requestMode === "ws" ? "ws" : "io"}
+              {requestMode === "ws" ? "ws" : requestMode === "mqtt" ? "mqtt" : "io"}
             </span>
           )}
           <VarAutocomplete
@@ -238,7 +239,9 @@ export function RequestPanel() {
             placeholder={
               requestMode === "ws"
                 ? "wss://echo.websocket.org"
-                : isMcp
+                : requestMode === "mqtt"
+                  ? "mqtt://test.mosquitto.org:1883"
+                  : isMcp
                   ? mcpStdio
                     ? "npx -y @modelcontextprotocol/server-everything"
                     : "https://mcp.example.com/mcp"

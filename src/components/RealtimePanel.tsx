@@ -12,7 +12,7 @@ const IDLE_RT = {
   open: null,
 };
 
-const PROTOCOL_LABEL: Record<RequestMode, string> = { http: "HTTP", ws: "WebSocket", sse: "SSE", socketio: "Socket.IO", mcp: "MCP" };
+const PROTOCOL_LABEL: Record<RequestMode, string> = { http: "HTTP", ws: "WebSocket", sse: "SSE", socketio: "Socket.IO", mcp: "MCP", mqtt: "MQTT" };
 
 /** Ack ids this session sent, so an ACK can name its event. */
 const pendingAcks = new Map<number, string>();
@@ -34,13 +34,14 @@ export function RealtimePanel() {
 
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    return rt.messages.filter((m) => (dir === "all" || m.direction === dir) && (!q || m.text.toLowerCase().includes(q)));
+    return rt.messages.filter((m) => (dir === "all" || m.direction === dir) && (!q || m.text.toLowerCase().includes(q) || !!m.topic?.toLowerCase().includes(q)));
   }, [rt.messages, filter, dir]);
 
   return (
     <div className="flex h-full flex-col">
       <StatusHeader status={rt.status} protocol={rt.protocol || PROTOCOL_LABEL[requestMode]} open={rt.open} onClear={rtClear} />
       {requestMode === "socketio" && <SocketIoSettings locked={rt.status === "open" || rt.status === "connecting"} />}
+      {requestMode === "mqtt" && <MqttSettings locked={rt.status === "open" || rt.status === "connecting"} connected={rt.status === "open"} />}
       {rt.messages.length > 0 && (
         <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-1.5 dark:border-white/[0.08]">
           <Search size={12} className="text-slate-400" />
@@ -57,9 +58,11 @@ export function RealtimePanel() {
         {rt.messages.length === 0 ? (
           <EmptyState
             icon={<Radio size={40} strokeWidth={1.3} />}
-            title={requestMode === "ws" ? "WebSocket console" : requestMode === "socketio" ? "Socket.IO console" : "SSE stream"}
+            title={requestMode === "ws" ? "WebSocket console" : requestMode === "socketio" ? "Socket.IO console" : requestMode === "mqtt" ? "MQTT client" : "SSE stream"}
             subtitle={
-              requestMode === "ws"
+              requestMode === "mqtt"
+                ? "Enter a broker — mqtt://host:1883, mqtts://host:8883 or wss://host/mqtt — add topics to subscribe to, and hit Connect. Username and password come from the Auth tab (Basic)."
+                : requestMode === "ws"
                 ? "Enter a ws:// or wss:// URL and hit Connect. Messages stream here; send text, JSON or binary frames from the box below."
                 : requestMode === "socketio"
                   ? "Enter the server URL (e.g. http://localhost:3000, or …/admin for a namespace) and hit Connect. Every event the server emits shows here; emit events from the box below."
@@ -72,6 +75,7 @@ export function RealtimePanel() {
       </div>
       {requestMode === "ws" && <SendBox disabled={rt.status !== "open"} />}
       {requestMode === "socketio" && <EmitBox disabled={rt.status !== "open"} />}
+      {requestMode === "mqtt" && <PublishBox disabled={rt.status !== "open"} />}
     </div>
   );
 }
@@ -296,8 +300,11 @@ function MessageRow({ msg, sio }: { msg: RtMessage; sio: boolean }) {
     <div className="group flex gap-2 rounded px-2 py-1 hover:bg-slate-50 dark:hover:bg-white/[0.02]">
       <Icon size={13} className={cx("mt-0.5 shrink-0", meta.cls)} />
       <div className="min-w-0 flex-1">
-        {(event || msg.binary || json !== undefined) && (
+        {(event || msg.binary || json !== undefined || msg.topic) && (
           <div className="mb-0.5 flex flex-wrap items-center gap-1.5">
+            {msg.topic && <span className="rounded bg-sky-500/10 px-1.5 font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">{msg.topic}</span>}
+            {msg.topic && !!msg.qos && <span className="text-[10px] text-slate-400">QoS {msg.qos}</span>}
+            {msg.retain && <span className="rounded bg-amber-500/10 px-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400">retained</span>}
             {event && <span className={cx("rounded bg-slate-100 px-1.5 font-mono text-[11px] font-semibold dark:bg-white/[0.06]", event.tone)}>{event.badge}</span>}
             {msg.binary && <span className="rounded bg-violet-500/10 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-violet-600 dark:text-violet-300">binary</span>}
             {msg.binary && bytes && [tab("hex", "Hex"), tab("base64", "Base64"), tab("utf8", "Text")]}
@@ -471,6 +478,166 @@ function EmitBox({ disabled }: { disabled: boolean }) {
         />
         <button onClick={emit} disabled={disabled || !event.trim()} className="no-drag inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-600 disabled:opacity-40">
           <Send size={14} /> Emit
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MqttSettings({ locked, connected }: { locked: boolean; connected: boolean }) {
+  const request = useStore((s) => s.request);
+  const patch = useStore((s) => s.patch);
+  const mqttAction = useStore((s) => s.mqttAction);
+  const o = request.mqtt ?? {};
+  const subs = o.subscriptions ?? [];
+  const set = (p: Partial<NonNullable<typeof request.mqtt>>) => patch({ mqtt: { ...o, ...p } });
+  const [topic, setTopic] = useState("");
+  const [qos, setQos] = useState(0);
+  const add = () => {
+    const t = topic.trim();
+    if (!t) return;
+    if (!subs.some((x) => x.topic === t)) set({ subscriptions: [...subs, { topic: t, qos }] });
+    if (connected) void mqttAction({ kind: "subscribe", topic: t, qos });
+    setTopic("");
+  };
+  return (
+    <div className="space-y-1.5 border-b border-slate-200 px-3 py-2 text-[11px] text-slate-500 dark:border-white/[0.08] dark:text-slate-400">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5" title={locked ? "Disconnect to change these" : undefined}>
+        <label className="flex items-center gap-1.5">
+          Client ID
+          <input value={o.clientId ?? ""} onChange={(e) => set({ clientId: e.target.value })} disabled={locked} placeholder="random" aria-label="MQTT client ID" className={cx(field, "w-36")} />
+        </label>
+        <label className="flex items-center gap-1.5">
+          Keep alive
+          <input type="number" min={5} max={65535} value={o.keepAliveSecs || 60} onChange={(e) => set({ keepAliveSecs: Math.max(5, Math.min(65535, Math.round(Number(e.target.value) || 60))) })} disabled={locked} aria-label="MQTT keep alive seconds" className={cx(field, "w-16 text-right")} />s
+        </label>
+        <label className="flex cursor-pointer items-center gap-1" title="Keep subscriptions and queued QoS 1/2 messages between connections (needs a fixed client ID)">
+          <input type="checkbox" checked={!!o.persistentSession} onChange={(e) => set({ persistentSession: e.target.checked })} disabled={locked} className="accent-indigo-500" /> Persistent session
+        </label>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span>Subscriptions</span>
+        {subs.map((sub) => (
+          <span key={sub.topic} className="flex items-center gap-1 rounded-md bg-sky-500/10 px-1.5 py-0.5 font-mono text-sky-700 dark:text-sky-300">
+            {sub.topic}
+            <span className="text-[10px] text-slate-400">Q{sub.qos}</span>
+            <button
+              onClick={() => {
+                set({ subscriptions: subs.filter((x) => x.topic !== sub.topic) });
+                if (connected) void mqttAction({ kind: "unsubscribe", topic: sub.topic });
+              }}
+              aria-label={`Unsubscribe from ${sub.topic}`}
+              className="text-slate-400 hover:text-rose-500"
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        <input
+          value={topic}
+          onChange={(e) => setTopic(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && add()}
+          placeholder="sensors/+/temperature or #"
+          aria-label="Topic to subscribe to"
+          className={cx(field, "w-48")}
+        />
+        <select value={qos} onChange={(e) => setQos(Number(e.target.value))} aria-label="Subscription QoS" className={cx(field, "font-sans")}>
+          <option value={0}>QoS 0</option>
+          <option value={1}>QoS 1</option>
+          <option value={2}>QoS 2</option>
+        </select>
+        <button onClick={add} className="rounded px-1.5 text-indigo-500 hover:bg-indigo-500/10">
+          Subscribe
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PublishBox({ disabled }: { disabled: boolean }) {
+  const mqttAction = useStore((s) => s.mqttAction);
+  const [topic, setTopic] = useState("");
+  const [payload, setPayload] = useState("");
+  const [qos, setQos] = useState(0);
+  const [retain, setRetain] = useState(false);
+  const [format, setFormat] = useState<SendFormat>("text");
+  const [error, setError] = useState<string | null>(null);
+  const publish = () => {
+    if (disabled) return;
+    const t = topic.trim();
+    if (!t || /[+#]/.test(t)) {
+      setError("Publish to a topic without wildcards (+ or #).");
+      return;
+    }
+    let body = payload;
+    let b64 = false;
+    if (format === "json") {
+      try {
+        JSON.parse(payload);
+      } catch (e) {
+        setError(`Not valid JSON: ${e instanceof Error ? e.message : String(e)}`);
+        return;
+      }
+    } else if (format === "base64") {
+      if (!isBase64(payload)) {
+        setError("That isn't valid base64.");
+        return;
+      }
+      body = payload.replace(/\s/g, "");
+      b64 = true;
+    } else if (format === "hex") {
+      const v = hexToBase64(payload);
+      if (v === null) {
+        setError("Hex needs pairs of 0-9 / a-f digits (spaces allowed).");
+        return;
+      }
+      body = v;
+      b64 = true;
+    }
+    setError(null);
+    void mqttAction({ kind: "publish", topic: t, payload: body, qos, retain, base64: b64 });
+  };
+  return (
+    <div className="border-t border-slate-200 p-2 dark:border-white/[0.08]">
+      <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+        <input value={topic} onChange={(e) => setTopic(e.target.value)} disabled={disabled} placeholder="Topic to publish to" aria-label="Publish topic" className={cx(field, "w-56")} />
+        <select value={qos} onChange={(e) => setQos(Number(e.target.value))} disabled={disabled} aria-label="Publish QoS" className={cx(field, "font-sans")}>
+          <option value={0}>QoS 0</option>
+          <option value={1}>QoS 1</option>
+          <option value={2}>QoS 2</option>
+        </select>
+        <label className="flex cursor-pointer items-center gap-1">
+          <input type="checkbox" checked={retain} onChange={(e) => setRetain(e.target.checked)} className="accent-indigo-500" /> Retain
+        </label>
+        {(["text", "json", "base64", "hex"] as const).map((f) => (
+          <button key={f} onClick={() => setFormat(f)} aria-pressed={format === f} className={cx("rounded px-1.5 py-0.5", format === f ? "bg-indigo-500/10 font-medium text-indigo-600 dark:text-indigo-300" : "hover:bg-slate-100 dark:hover:bg-white/[0.05]")}>
+            {f === "text" ? "Text" : f === "json" ? "JSON" : f === "base64" ? "Base64" : "Hex"}
+          </button>
+        ))}
+        {error && <span className="truncate text-rose-500">{error}</span>}
+      </div>
+      <div className="flex items-end gap-2">
+        <textarea
+          value={payload}
+          onChange={(e) => {
+            setPayload(e.target.value);
+            setError(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              publish();
+            }
+          }}
+          disabled={disabled}
+          placeholder={disabled ? "Connect to publish…" : FORMAT_HINT[format]}
+          aria-label="Message payload"
+          rows={2}
+          spellCheck={false}
+          className="no-drag min-h-0 flex-1 resize-none rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-[12px] text-slate-800 outline-none placeholder:text-slate-400 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-100 dark:placeholder:text-slate-500"
+        />
+        <button onClick={publish} disabled={disabled || !topic.trim()} className="no-drag inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-600 disabled:opacity-40">
+          <Send size={14} /> Publish
         </button>
       </div>
     </div>

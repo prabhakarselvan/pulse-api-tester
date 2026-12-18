@@ -7,6 +7,7 @@ mod store;
 mod visualizer;
 mod mock;
 mod mcp;
+mod mqtt;
 
 use std::sync::Mutex;
 use store::Db;
@@ -55,6 +56,11 @@ pub fn run() {
             mcp::mcp_connect,
             mcp::mcp_request,
             mcp::mcp_close,
+            mqtt::mqtt_connect,
+            mqtt::mqtt_subscribe,
+            mqtt::mqtt_unsubscribe,
+            mqtt::mqtt_publish,
+            mqtt::mqtt_disconnect,
             mock::mock_start,
             mock::mock_stop,
             mock::mock_status,

@@ -92,7 +92,7 @@ export type ResponseTab =
 export type BodyView = "pretty" | "raw" | "preview" | "tree";
 
 /** Protocol the request builder is driving. */
-export type RequestMode = "http" | "ws" | "sse" | "socketio" | "mcp";
+export type RequestMode = "http" | "ws" | "sse" | "socketio" | "mcp" | "mqtt";
 
 export interface McpLogEntry {
   id: number;
@@ -127,6 +127,10 @@ export interface RtMessage {
   binary?: boolean;
   /** Binary frame contents (base64, first 1 MB). */
   base64?: string;
+  /** MQTT: topic, QoS, retained flag. */
+  topic?: string;
+  qos?: number;
+  retain?: boolean;
   at: number;
 }
 
@@ -420,6 +424,13 @@ interface State {
   rtSend: (text: string, binary?: boolean) => Promise<void>;
   rtDisconnect: () => Promise<void>;
   rtClear: () => void;
+  /** MQTT on the open connection: subscribe, unsubscribe or publish. */
+  mqttAction: (
+    action:
+      | { kind: "subscribe"; topic: string; qos: number }
+      | { kind: "unsubscribe"; topic: string }
+      | { kind: "publish"; topic: string; payload: string; qos: number; retain: boolean; base64: boolean },
+  ) => Promise<void>;
 
   mcp: McpState;
   mcpConnect: () => Promise<void>;
@@ -616,7 +627,7 @@ function appendMsg(
   list: RtMessage[],
   direction: RtMessage["direction"],
   text: string,
-  extra?: { bytes?: number; binary?: boolean; base64?: string },
+  extra?: { bytes?: number; binary?: boolean; base64?: string; topic?: string; qos?: number; retain?: boolean },
 ): RtMessage[] {
   const msg: RtMessage = {
     id: ++rtMsgSeq,
@@ -1044,7 +1055,7 @@ export const useStore = create<State>((set, get) => {
   }
   // The request's kind, as stored with it (absent/"" = HTTP).
   const modeOf = (r: HttpRequest): RequestMode =>
-    r.mode === "ws" || r.mode === "sse" || r.mode === "socketio" || r.mode === "mcp" ? r.mode : "http";
+    r.mode === "ws" || r.mode === "sse" || r.mode === "socketio" || r.mode === "mcp" || r.mode === "mqtt" ? r.mode : "http";
   // Replacing the active tab's request ends any realtime connection that tab
   // owns, so a live socket never appears to belong to a different request.
   const dropOwnedRealtime = () => {
@@ -1889,7 +1900,7 @@ export const useStore = create<State>((set, get) => {
             // Older tabs kept params outside the URL; mirror them into it.
             req = normalizeUrlParams(req);
             const mode: RequestMode =
-              d.requestMode === "ws" || d.requestMode === "sse" || d.requestMode === "socketio" || d.requestMode === "mcp" ? d.requestMode : "http";
+              d.requestMode === "ws" || d.requestMode === "sse" || d.requestMode === "socketio" || d.requestMode === "mcp" || d.requestMode === "mqtt" ? d.requestMode : "http";
             req.mode = mode;
             // Restore the collection link only if it's well-formed.
             const cs = d.collectionSource;
@@ -2721,7 +2732,7 @@ export const useStore = create<State>((set, get) => {
     await get().rtDisconnect();
 
     const mode = get().requestMode;
-    if (mode !== "ws" && mode !== "sse" && mode !== "socketio") return;
+    if (mode !== "ws" && mode !== "sse" && mode !== "socketio" && mode !== "mqtt") return;
     let request = get().request;
     if (!request.url.trim()) {
       set({ rt: { ...freshRt(), status: "error", error: "Enter a URL to connect." } });
@@ -2740,7 +2751,7 @@ export const useStore = create<State>((set, get) => {
     set({
       rt: {
         status: "connecting",
-        protocol: mode === "ws" ? "WebSocket" : mode === "socketio" ? "Socket.IO" : "SSE",
+        protocol: mode === "ws" ? "WebSocket" : mode === "socketio" ? "Socket.IO" : mode === "mqtt" ? "MQTT" : "SSE",
         connId: null,
         messages: appendMsg([], "system", `Connecting to ${request.url}…`),
         open: null,
@@ -2754,6 +2765,32 @@ export const useStore = create<State>((set, get) => {
     channel.onmessage = (ev) => {
       if (myEpoch === rtEpoch) handleStreamEvent(ev);
     };
+
+    if (mode === "mqtt") {
+      const mq = new api.Channel<api.MqttEvent>();
+      mq.onmessage = (ev) => {
+        if (myEpoch !== rtEpoch) return;
+        if (ev.kind === "open") {
+          set((s) => ({ rt: { ...s.rt, status: "open", messages: appendMsg(s.rt.messages, "system", `Connected to ${ev.broker}${ev.sessionPresent ? " (session resumed)" : ""}`) } }));
+        } else if (ev.kind === "message") {
+          set((s) => ({
+            rt: {
+              ...s.rt,
+              messages: appendMsg(s.rt.messages, ev.direction, ev.payload, { bytes: ev.bytes, binary: ev.base64 !== undefined, base64: ev.base64, topic: ev.topic, qos: ev.qos, retain: ev.retain }),
+            },
+          }));
+        } else handleStreamEvent(ev);
+      };
+      const o = request.mqtt ?? {};
+      try {
+        const id = await api.mqttConnect(request, vars, { clientId: o.clientId ?? "", username: "", password: "", keepAliveSecs: o.keepAliveSecs || 60, cleanSession: !o.persistentSession, subscriptions: (o.subscriptions ?? []).filter((t) => t.topic.trim()) }, mq);
+        if (myEpoch === rtEpoch) set((s) => ({ rt: { ...s.rt, connId: id } }));
+        else api.mqttDisconnect(id).catch(() => {});
+      } catch (e) {
+        if (myEpoch === rtEpoch) set((s) => ({ rt: { ...s.rt, status: "error", error: String(e), messages: appendMsg(s.rt.messages, "error", String(e)) } }));
+      }
+      return;
+    }
 
     try {
       const id =
@@ -2808,6 +2845,7 @@ export const useStore = create<State>((set, get) => {
       // Close via the ACTUAL connection's protocol, not the current mode
       // (the user may have switched tabs/mode while a socket is live).
       if (rt.protocol === "SSE") await api.sseClose(id);
+      else if (rt.protocol === "MQTT") await api.mqttDisconnect(id);
       else await api.wsClose(id);
     } catch {
       /* already gone */
@@ -2815,5 +2853,17 @@ export const useStore = create<State>((set, get) => {
   },
 
   rtClear: () => set((s) => ({ rt: { ...s.rt, messages: [] } })),
+
+  mqttAction: async (action) => {
+    const { rt } = get();
+    if (rt.protocol !== "MQTT" || rt.status !== "open" || !rt.connId || rt.ownerTabId !== get().activeTabId) return;
+    try {
+      if (action.kind === "subscribe") await api.mqttSubscribe(rt.connId, action.topic, action.qos);
+      else if (action.kind === "unsubscribe") await api.mqttUnsubscribe(rt.connId, action.topic);
+      else await api.mqttPublish(rt.connId, action.topic, action.payload, action.qos, action.retain, action.base64);
+    } catch (e) {
+      set((s) => ({ rt: { ...s.rt, messages: appendMsg(s.rt.messages, "error", String(e)) } }));
+    }
+  },
   };
 });

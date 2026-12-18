@@ -2169,6 +2169,7 @@ mod tests {
             http_version: String::new(),
             socket_io: Default::default(),
             mcp: Default::default(),
+            mqtt: Default::default(),
         };
         let url = build_url(&req).unwrap();
         assert_eq!(url.scheme(), "https");
@@ -2213,6 +2214,7 @@ mod tests {
             http_version: String::new(),
             socket_io: Default::default(),
             mcp: Default::default(),
+            mqtt: Default::default(),
         };
         let url = build_url(&req).unwrap();
         let q = url.query().unwrap();
@@ -2296,6 +2298,7 @@ mod tests {
             http_version: String::new(),
             socket_io: Default::default(),
             mcp: Default::default(),
+            mqtt: Default::default(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared
@@ -2347,6 +2350,7 @@ mod tests {
             http_version: String::new(),
             socket_io: Default::default(),
             mcp: Default::default(),
+            mqtt: Default::default(),
         };
         let prepared = prepare_request(&req).unwrap();
         let ct = prepared

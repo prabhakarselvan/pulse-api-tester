@@ -189,6 +189,27 @@ export const listTrash = () => invoke<TrashEntry[]>("list_trash");
 export const getTrash = (id: string) => invoke<TrashEntry>("get_trash", { id });
 /** Delete one entry for good, or empty the trash (no id). */
 export const deleteTrash = (id?: string) => invoke<number>("delete_trash", { id: id ?? null });
+export type MqttEvent =
+  | { kind: "open"; broker: string; sessionPresent: boolean }
+  | { kind: "message"; direction: "sent" | "received"; topic: string; payload: string; base64?: string; bytes: number; qos: number; retain: boolean }
+  | { kind: "info"; message: string }
+  | { kind: "error"; message: string }
+  | { kind: "closed"; reason: string };
+export interface MqttConnectOptions {
+  clientId: string;
+  username: string;
+  password: string;
+  keepAliveSecs: number;
+  cleanSession: boolean;
+  subscriptions: { topic: string; qos: number }[];
+}
+export const mqttConnect = (request: HttpRequest, variables: Record<string, string>, options: MqttConnectOptions, onEvent: Channel<MqttEvent>) =>
+  invoke<string>("mqtt_connect", { request, variables: injectDynamicVars(request, variables), options, onEvent });
+export const mqttSubscribe = (id: string, topic: string, qos: number) => invoke<void>("mqtt_subscribe", { id, topic, qos });
+export const mqttUnsubscribe = (id: string, topic: string) => invoke<void>("mqtt_unsubscribe", { id, topic });
+export const mqttPublish = (id: string, topic: string, payload: string, qos: number, retain: boolean, base64 = false) =>
+  invoke<void>("mqtt_publish", { id, topic, payload, qos, retain, base64 });
+export const mqttDisconnect = (id: string) => invoke<void>("mqtt_disconnect", { id });
 export type McpEvent =
   | { kind: "message"; direction: "sent" | "received"; text: string }
   | { kind: "log"; stream: string; text: string }

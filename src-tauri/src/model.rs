@@ -452,6 +452,35 @@ pub struct HttpRequest {
     /// MCP connection options (mode "mcp").
     #[serde(default, skip_serializing_if = "McpOptions::is_default")]
     pub mcp: McpOptions,
+    /// MQTT connection options (mode "mqtt").
+    #[serde(default, skip_serializing_if = "MqttOptions::is_default")]
+    pub mqtt: MqttOptions,
+}
+
+/// MQTT request settings saved with the request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MqttOptions {
+    /// "" = a random pulse-xxxxxxxx id per connection.
+    pub client_id: String,
+    /// 0 = the default (60 s).
+    pub keep_alive_secs: u16,
+    /// Keep the session (subscriptions, queued QoS 1/2 messages) between connections.
+    pub persistent_session: bool,
+    pub subscriptions: Vec<MqttTopic>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MqttTopic {
+    pub topic: String,
+    pub qos: u8,
+}
+
+impl MqttOptions {
+    pub fn is_default(&self) -> bool {
+        *self == MqttOptions::default()
+    }
 }
 
 /// How an MCP request connects: over HTTP (the URL) or stdio (the URL field
