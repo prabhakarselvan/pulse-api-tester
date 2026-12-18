@@ -574,6 +574,56 @@ const VALUE_FLAGS = new Set([
 ]);
 
 /** Parse a `curl …` command into an HttpRequest. Returns null if not curl. */
+/** A gRPC request from a grpcurl command line (the reverse of toGrpcurl). */
+export function parseGrpcurl(input: string): HttpRequest | null {
+  const text = input.trim();
+  if (!/^grpcurl\b/.test(text)) return null;
+  const tokens = tokenize(text).slice(1);
+  const req = defaultRequest();
+  const headers: KeyValue[] = [];
+  const positional: string[] = [];
+  let plaintext = false;
+  let message = "";
+  // Flags that take a value (grpcurl accepts -flag value and -flag=value).
+  const withValue = new Set(["H", "rpc-header", "reflect-header", "d", "import-path", "proto", "protoset", "max-time", "connect-timeout", "authority", "cert", "key", "cacert", "servername", "user-agent", "format", "max-msg-sz", "keepalive-time", "unix"]);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const m = /^--?([\w-]+)(?:=(.*))?$/.exec(t);
+    if (!m || /^-?\d/.test(t.slice(1))) {
+      positional.push(t);
+      continue;
+    }
+    const [, flag, inline] = m;
+    const value = inline ?? (withValue.has(flag) ? tokens[++i] ?? "" : "");
+    if (flag === "plaintext") plaintext = true;
+    else if (flag === "insecure") req.verifyTls = false;
+    else if (flag === "H" || flag === "rpc-header") {
+      const idx = value.indexOf(":");
+      if (idx > 0) headers.push({ enabled: true, key: value.slice(0, idx).trim(), value: value.slice(idx + 1).trim() });
+    } else if (flag === "d") message = value === "@" ? "" : value;
+    else if (flag === "max-time") {
+      const secs = Number(value);
+      if (secs > 0) req.timeoutMs = Math.round(secs * 1000);
+    }
+  }
+  const [addr = "", rawMethod = ""] = positional;
+  if (!addr) return null;
+  // grpcurl writes the method as pkg.Service/Method or pkg.Service.Method.
+  const method = rawMethod.includes("/") ? rawMethod.replace(/^\//, "") : rawMethod.replace(/\.([^.]+)$/, "/$1");
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(addr);
+  req.url = hasScheme ? addr : `${plaintext ? "grpc" : "grpcs"}://${addr}`;
+  req.headers = headers;
+  req.mode = "grpc";
+  let pretty = message;
+  try {
+    if (message.trim()) pretty = JSON.stringify(JSON.parse(message), null, 2);
+  } catch {
+    /* keep it as written */
+  }
+  req.grpc = { method, message: pretty, source: "reflection" };
+  return req;
+}
+
 export function parseCurl(input: string): HttpRequest | null {
   const text = input.trim();
   if (!/^curl\b/.test(text)) return null;

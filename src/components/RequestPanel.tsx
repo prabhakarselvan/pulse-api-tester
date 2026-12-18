@@ -4,7 +4,7 @@ import { kvMap, tabIsDirty, useStore, type BuilderTab } from "../store";
 import { paramsFromUrl, syncPathVariables, urlFromParams } from "../lib/urlParams";
 import type { Auth, CollectionItem, KeyValue, SavedEnvironment } from "../lib/types";
 import { methodColor, type BodyLang } from "../lib/format";
-import { GENERATORS as ALL_GENERATORS, GRPC_GENERATORS, parseCurl } from "../lib/codegen";
+import { GENERATORS as ALL_GENERATORS, GRPC_GENERATORS, parseCurl, parseGrpcurl } from "../lib/codegen";
 import { useMcpConnect } from "./McpPanel";
 import { GrpcDefinitionTab, GrpcMessageTab, GrpcMethodPicker, GrpcTlsToggle } from "./GrpcRequest";
 import { DEFAULT_REDIRECT, obtainToken, refreshIfExpired, tokenFields } from "../lib/oauth";
@@ -255,6 +255,15 @@ export function RequestPanel() {
             onEnter={primaryAction}
             // Pasting a cURL command fills in the whole request (like Postman).
             onPasteText={(text) => {
+              if (/^\s*grpcurl\s/i.test(text)) {
+                const g = parseGrpcurl(text);
+                if (!g) return false;
+                setRequest(g);
+                if (requestMode !== "grpc") setRequestMode("grpc");
+                setCurlNote(`Imported from grpcurl: ${g.grpc?.method || "pick a method"} with ${g.headers.length} metadata entr${g.headers.length === 1 ? "y" : "ies"}${g.grpc?.message ? " and a message" : ""}.`);
+                setTimeout(() => setCurlNote(null), 4000);
+                return true;
+              }
               if (!/^\s*curl\s/i.test(text)) return false;
               const parsed = parseCurl(text);
               if (!parsed) return false;
