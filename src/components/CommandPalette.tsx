@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Command, Folder, Layers, Play, Search, Zap } from "lucide-react";
-import { useStore } from "../store";
+import { useStore, type RequestMode } from "../store";
+
+const NEW_KINDS: [RequestMode, string, "graphql"?][] = [
+  ["http", "HTTP request"],
+  ["http", "GraphQL request", "graphql"],
+  ["grpc", "gRPC request"],
+  ["ws", "WebSocket request"],
+  ["socketio", "Socket.IO request"],
+  ["sse", "Server-Sent Events request"],
+  ["mqtt", "MQTT request"],
+  ["mcp", "MCP connection"],
+];
 import type { CollectionItem, HttpRequest } from "../lib/types";
 import { searchWorkspace, type ContentHit } from "../lib/workspaceSearch";
 import { methodColor, requestTag } from "../lib/format";
@@ -102,12 +113,34 @@ export function CommandPalette() {
     const fire = (name: string) => () => window.dispatchEvent(new CustomEvent(name));
     const out: Entry[] = [
       { id: "a:new", group: "Actions", label: "New request tab", keys: `${MOD}T`, run: st.newTab },
-      { id: "a:send", group: "Actions", label: "Send request", keys: `${MOD}↵`, run: () => void st.send() },
+      // One entry per kind of request, like Postman's New menu.
+      ...NEW_KINDS.map(([mode, label, extra]): Entry => ({
+        id: `a:new-${label}`,
+        group: "Actions",
+        label: `New ${label}`,
+        run: () => {
+          st.newTab();
+          const s = useStore.getState();
+          s.setRequestMode(mode);
+          if (extra === "graphql") {
+            s.patch({ method: "POST", body: { ...s.request.body, mode: "graphql" } });
+            s.setBuilderTab("body");
+          }
+        },
+      })),
+      // The same as ⌘↵: send, invoke or connect, depending on the request.
+      {
+        id: "a:send",
+        group: "Actions",
+        label: st.requestMode === "http" ? "Send request" : st.requestMode === "grpc" ? "Invoke the gRPC method" : "Connect / disconnect",
+        keys: `${MOD}↵`,
+        run: () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, ctrlKey: !/Mac/.test(navigator.platform) })),
+      },
       { id: "a:reopen", group: "Actions", label: "Reopen closed tab", keys: `${MOD}⇧T`, run: st.reopenClosedTab },
       { id: "a:console", group: "Actions", label: "Toggle console", keys: `${MOD}⌥C`, run: () => st.setConsoleOpen(!st.consoleOpen) },
       { id: "a:theme", group: "Actions", label: `Switch to ${st.theme === "dark" ? "light" : "dark"} theme`, run: st.toggleTheme },
       { id: "a:layout", group: "Actions", label: "Toggle response position (right / bottom)", run: st.toggleLayout },
-      { id: "a:import", group: "Actions", label: "Import (Postman, OpenAPI, cURL)…", run: () => setModal("import") },
+      { id: "a:import", group: "Actions", label: "Import (Postman, Insomnia, OpenAPI, HAR, WSDL, cURL)…", run: () => setModal("import") },
       { id: "a:envs", group: "Actions", label: "Environments & globals…", run: () => setModal("envs") },
       { id: "a:keys", group: "Actions", label: "Keyboard shortcuts", keys: `${MOD}/`, run: fire(PALETTE_EVENTS.openShortcuts) },
       { id: "a:settings", group: "Actions", label: "Settings (certificates, proxy, limits)…", run: fire("pulse:open-settings") },
