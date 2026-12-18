@@ -244,6 +244,7 @@ pub async fn oauth2_token(
         socket_io: Default::default(),
         mcp: Default::default(),
         mqtt: Default::default(),
+        grpc: Default::default(),
         unix_socket: String::new(),
     };
 
@@ -923,6 +924,7 @@ pub async fn geo_lookup(ip: String) -> Result<String, String> {
         socket_io: Default::default(),
         mcp: Default::default(),
         mqtt: Default::default(),
+        grpc: Default::default(),
         unix_socket: String::new(),
     };
     let res = net::execute(req).await?;
@@ -963,6 +965,7 @@ pub async fn fetch_wsdl(url: String) -> Result<String, String> {
         socket_io: Default::default(),
         mcp: Default::default(),
         mqtt: Default::default(),
+        grpc: Default::default(),
         unix_socket: String::new(),
     };
     let res = net::execute(req).await?;
@@ -1076,6 +1079,14 @@ fn apply_vars(s: &str, vars: &HashMap<String, String>) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Resolve `{{variables}}` (environment, dynamic and vault) in a piece of
+/// text, exactly as a send would (the gRPC message is encoded in the UI).
+/// Async (off the main thread): a vault value may wait on a Keychain prompt.
+#[tauri::command]
+pub async fn resolve_text(text: String, variables: Option<HashMap<String, String>>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || apply_vars(&text, &variables.unwrap_or_default())).await.map_err(|e| e.to_string())
 }
 
 /// Produce a copy of `req` with `{{variable}}` references resolved from `vars`.
@@ -1264,6 +1275,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            grpc: Default::default(),
             unix_socket: String::new(),
         };
 
@@ -1373,6 +1385,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            grpc: Default::default(),
             unix_socket: String::new(),
         };
         let out = substitute_request(&req, &vars);

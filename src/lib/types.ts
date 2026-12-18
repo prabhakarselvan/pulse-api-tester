@@ -162,6 +162,22 @@ export interface AsapAuth {
   claims?: string;
 }
 
+export interface ProtoFile {
+  /** The path other files import it by (e.g. "shop/v1/catalog.proto"). */
+  name: string;
+  /** .proto text, or "base64:…" for a compiled descriptor set (protoc -o / buf build -o). */
+  content: string;
+}
+export interface GrpcOptions {
+  /** "package.Service/Method". */
+  method?: string;
+  /** The request message as JSON. */
+  message?: string;
+  /** "" / "reflection": ask the server; "proto": the saved files. */
+  source?: "" | "reflection" | "proto";
+  protoFiles?: ProtoFile[];
+}
+
 export interface HttpRequest {
   method: string;
   url: string;
@@ -180,7 +196,9 @@ export interface HttpRequest {
   clientKeyPem: string;
   /** Request kind, saved with the request so WebSocket/SSE requests reopen in
    *  the right mode. Absent or "" means HTTP. */
-  mode?: "http" | "ws" | "sse" | "socketio" | "mcp" | "mqtt" | "";
+  mode?: "http" | "ws" | "sse" | "socketio" | "mcp" | "mqtt" | "grpc" | "";
+  /** gRPC: the method, the message (JSON) and where the service definition comes from. */
+  grpc?: GrpcOptions;
   /** MQTT settings: client id, keep-alive, persistent session, subscriptions. */
   mqtt?: { clientId?: string; keepAliveSecs?: number; persistentSession?: boolean; subscriptions?: { topic: string; qos: number }[] };
   /** How a Socket.IO request connects. */

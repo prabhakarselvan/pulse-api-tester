@@ -458,6 +458,38 @@ pub struct HttpRequest {
     /// MQTT connection options (mode "mqtt").
     #[serde(default, skip_serializing_if = "MqttOptions::is_default")]
     pub mqtt: MqttOptions,
+    /// gRPC call settings (mode "grpc").
+    #[serde(default, skip_serializing_if = "GrpcOptions::is_default")]
+    pub grpc: GrpcOptions,
+}
+
+/// A gRPC request: the method, the message (JSON) and where the service
+/// definition comes from (server reflection, or .proto files saved here).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GrpcOptions {
+    /// "package.Service/Method".
+    pub method: String,
+    /// The request message as JSON (may hold {{variables}}).
+    pub message: String,
+    /// "" / "reflection" (ask the server) or "proto" (the files below).
+    pub source: String,
+    pub proto_files: Vec<ProtoFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProtoFile {
+    /// The path other files import it by (e.g. "shop/v1/catalog.proto").
+    pub name: String,
+    /// .proto text, or "base64:…" for a compiled descriptor set.
+    pub content: String,
+}
+
+impl GrpcOptions {
+    pub fn is_default(&self) -> bool {
+        *self == GrpcOptions::default()
+    }
 }
 
 /// MQTT request settings saved with the request.

@@ -77,8 +77,8 @@ pub struct StreamConn {
 /// Default port for a scheme when the URL omits one.
 fn default_port(scheme: &str) -> Option<u16> {
     match scheme {
-        "https" | "wss" => Some(443),
-        "http" | "ws" => Some(80),
+        "https" | "wss" | "grpcs" => Some(443),
+        "http" | "ws" | "grpc" => Some(80),
         _ => None,
     }
 }
@@ -86,6 +86,16 @@ fn default_port(scheme: &str) -> Option<u16> {
 /// Connect to `url`, measuring DNS/TCP/TLS, honouring the request's proxy, TLS
 /// verification and client-certificate settings.
 pub async fn connect_stream(url: &Url, is_tls: bool, req: &HttpRequest) -> anyhow::Result<StreamConn> {
+    Ok(connect_with(url, is_tls, req, true).await?.0)
+}
+
+/// Like `connect_stream`, but TLS offers HTTP/2 through ALPN (for gRPC).
+/// Returns whether the server picked h2.
+pub async fn connect_stream_h2(url: &Url, is_tls: bool, req: &HttpRequest) -> anyhow::Result<(StreamConn, bool)> {
+    connect_with(url, is_tls, req, false).await
+}
+
+async fn connect_with(url: &Url, is_tls: bool, req: &HttpRequest, http1_only: bool) -> anyhow::Result<(StreamConn, bool)> {
     let host = url
         .host_str()
         .ok_or_else(|| anyhow!("URL has no host"))?
@@ -133,10 +143,10 @@ pub async fn connect_stream(url: &Url, is_tls: bool, req: &HttpRequest) -> anyho
 
     // --- TLS (bounded by `timeout`, so a peer that completes the TCP connect
     // then stalls during the handshake cannot hang the realtime command forever) ---
-    let (stream, tls_info, tls_ms) = if is_tls {
+    let (stream, tls_info, tls_ms, is_h2) = if is_tls {
         let tls_start = Instant::now();
-        // This connection speaks HTTP/1.1 (the WebSocket Upgrade / SSE request
-        // is written by hand), so never let ALPN pick h2.
+        // WebSocket / SSE speak HTTP/1.1 (the Upgrade / SSE request is written
+        // by hand), so they never let ALPN pick h2; gRPC asks for it.
         let host_cert = if req.client_cert_pem.trim().is_empty() {
             crate::net::settings::client_cert_for(&host, port)
         } else {
@@ -146,21 +156,22 @@ pub async fn connect_stream(url: &Url, is_tls: bool, req: &HttpRequest) -> anyho
             Some(c) => (c.cert_pem.clone(), c.key_pem.clone()),
             None => (req.client_cert_pem.clone(), req.client_key_pem.clone()),
         };
-        let handshake = tls::handshake(tcp, &host, req.verify_tls, &cert_pem, &key_pem, true);
-        let (tls_stream, tls_info, _is_h2) = tokio::time::timeout(timeout, handshake)
+        let handshake = tls::handshake(tcp, &host, req.verify_tls, &cert_pem, &key_pem, http1_only);
+        let (tls_stream, tls_info, is_h2) = tokio::time::timeout(timeout, handshake)
             .await
-            .map_err(|_| anyhow!("TLS handshake timed out"))?
-            .context("TLS handshake failed")?;
+            // tls::handshake's own error already starts "TLS handshake failed".
+            .map_err(|_| anyhow!("TLS handshake timed out"))??;
         (
             MaybeTls::Tls(Box::new(tls_stream)),
             Some(tls_info),
             ms(tls_start.elapsed()),
+            is_h2,
         )
     } else {
-        (MaybeTls::Plain(tcp), None, 0.0)
+        (MaybeTls::Plain(tcp), None, 0.0, false)
     };
 
-    Ok(StreamConn {
+    Ok((StreamConn {
         stream,
         dns: dns_result.info,
         tls: tls_info,
@@ -172,5 +183,5 @@ pub async fn connect_stream(url: &Url, is_tls: bool, req: &HttpRequest) -> anyho
         dns_ms,
         tcp_ms,
         tls_ms,
-    })
+    }, is_h2))
 }

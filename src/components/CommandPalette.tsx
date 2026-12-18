@@ -4,7 +4,7 @@ import { Command, Folder, Layers, Play, Search, Zap } from "lucide-react";
 import { useStore } from "../store";
 import type { CollectionItem, HttpRequest } from "../lib/types";
 import { searchWorkspace, type ContentHit } from "../lib/workspaceSearch";
-import { methodColor } from "../lib/format";
+import { methodColor, requestTag } from "../lib/format";
 import { cx } from "./ui";
 import { ImportModal } from "./CollectionsPanel";
 import { EnvManagerModal } from "./EnvManager";
@@ -128,7 +128,7 @@ export function CommandPalette() {
         group: "Requests",
         label: s.name,
         detail: `Saved · ${s.request.url}`,
-        method: s.request.method,
+        method: requestTag(s.request),
         run: () => st.loadSaved(s),
       });
     }
@@ -139,7 +139,7 @@ export function CommandPalette() {
           group: "Requests",
           label: item.name,
           detail: `${path} · ${(item.request as HttpRequest).url}`,
-          method: item.request!.method,
+          method: requestTag(item.request),
           run: () =>
             st.loadCollectionRequest(
               { collectionId: c.id, itemId: item.id, itemName: item.name, collectionName: c.name },

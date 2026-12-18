@@ -19,6 +19,7 @@ import {
   statusColor,
 } from "../lib/format";
 import { CodeEditor } from "./CodeEditor";
+import { explainError } from "../lib/netErrors";
 import { SetVariableFromSelection, type TextSelection } from "./SetVariable";
 import { SaveExampleButton } from "./Examples";
 import { NetworkPanel } from "./NetworkPanel";
@@ -715,11 +716,19 @@ function LoadingState() {
 }
 
 function ErrorState({ error }: { error: string }) {
+  const ex = explainError(error);
   return (
     <EmptyState
       icon={<AlertTriangle size={40} strokeWidth={1.3} className="text-rose-400" />}
-      title="Request failed"
-      subtitle={error}
-    />
+      title={ex ? ex.title : "Request failed"}
+      subtitle={ex ? ex.hint : error}
+    >
+      {ex && (
+        <details className="max-w-md text-left text-[11px] text-slate-400">
+          <summary className="cursor-pointer">Details</summary>
+          <pre className="mt-1 whitespace-pre-wrap break-all font-mono">{error}</pre>
+        </details>
+      )}
+    </EmptyState>
   );
 }

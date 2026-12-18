@@ -382,8 +382,7 @@ async fn perform_single(
             key_pem,
             req.http_version == "http1",
         )
-        .await
-        .context("TLS handshake failed")?;
+        .await?; // its error already starts "TLS handshake failed"
         let tls_ms = ms(tls_start.elapsed());
         // Drop the handshake records — from here the tap holds only the
         // application data encrypted under the negotiated cipher suite.
@@ -2259,6 +2258,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            grpc: Default::default(),
             unix_socket: String::new(),
         };
         let url = build_url(&req).unwrap();
@@ -2305,6 +2305,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            grpc: Default::default(),
             unix_socket: String::new(),
         };
         let url = build_url(&req).unwrap();
@@ -2390,6 +2391,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            grpc: Default::default(),
             unix_socket: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();
@@ -2443,6 +2445,7 @@ mod tests {
             socket_io: Default::default(),
             mcp: Default::default(),
             mqtt: Default::default(),
+            grpc: Default::default(),
             unix_socket: String::new(),
         };
         let prepared = prepare_request(&req).unwrap();

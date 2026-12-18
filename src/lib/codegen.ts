@@ -474,6 +474,37 @@ export function toSwift(req: HttpRequest): string {
   return NOTE_PARTS(req, "//") + lines.join("\n");
 }
 
+/** A grpcurl command for a gRPC request. */
+export function toGrpcurl(req: HttpRequest): string {
+  const raw = req.url.trim();
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(raw)?.[1]?.toLowerCase();
+  let addr = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0] || "localhost:50051";
+  const hasPort = /:\d+$/.test(addr);
+  const tls = scheme ? scheme === "grpcs" || scheme === "https" : !hasPort || addr.endsWith(":443");
+  if (!hasPort) addr += tls ? ":443" : ":80";
+  const parts = ["grpcurl"];
+  if (!tls) parts.push("-plaintext");
+  else if (!req.verifyTls) parts.push("-insecure");
+  for (const h of effectiveHeaders({ ...req, body: { ...req.body, mode: "none" } })) parts.push("-H", sq(`${h.key.toLowerCase()}: ${h.value}`));
+  const g = req.grpc ?? {};
+  if (g.source === "proto" && g.protoFiles?.length) {
+    const main = g.protoFiles.find((f) => /\bservice\s+\w+\s*\{/.test(f.content)) ?? g.protoFiles[0];
+    parts.push(main.content.startsWith("base64:") ? `-protoset ${sq(main.name)}` : `-import-path . -proto ${sq(main.name)}`);
+  }
+  if (req.timeoutMs > 0) parts.push(`-max-time ${Math.ceil(req.timeoutMs / 1000)}`);
+  let msg = (g.message ?? "").trim();
+  try {
+    msg = JSON.stringify(JSON.parse(msg));
+  } catch {
+    /* keep it as written */
+  }
+  if (msg) parts.push("-d", sq(msg));
+  parts.push(addr, g.method?.trim() || "package.Service/Method");
+  return parts.join(" ");
+}
+
+export const GRPC_GENERATORS: { id: string; label: string; gen: (r: HttpRequest) => string }[] = [{ id: "grpcurl", label: "grpcurl", gen: toGrpcurl }];
+
 export const GENERATORS: { id: string; label: string; gen: (r: HttpRequest) => string }[] = [
   { id: "curl", label: "cURL", gen: toCurl },
   { id: "httpie", label: "HTTPie", gen: toHttpie },

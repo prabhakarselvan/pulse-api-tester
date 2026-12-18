@@ -1,6 +1,6 @@
 import { History, Search, Star, Trash2, X } from "lucide-react";
 import { useStore, type SidebarTab } from "../store";
-import { methodColor, statusColor, timeAgo } from "../lib/format";
+import { methodColor, requestTag, statusColor, timeAgo } from "../lib/format";
 import { SAMPLES } from "../lib/samples";
 import { CollectionsPanel } from "./CollectionsPanel";
 import { MonitorsPanel } from "./MonitorsPanel";
@@ -107,8 +107,8 @@ function HistoryList() {
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-left transition hover:border-indigo-300 hover:shadow-sm dark:border-white/[0.08] dark:bg-white/[0.02] dark:hover:border-indigo-500/40"
             >
               <div className="flex items-center gap-2">
-                <span className={cx("font-mono text-[11px] font-bold", methodColor(s.request.method))}>
-                  {s.request.method}
+                <span className={cx("font-mono text-[11px] font-bold", methodColor(requestTag(s.request)))}>
+                  {requestTag(s.request)}
                 </span>
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
                   {s.name}
@@ -145,8 +145,8 @@ function HistoryList() {
           className="block w-full border-b border-slate-100 px-3 py-2 text-left transition hover:bg-slate-100 dark:border-white/[0.04] dark:hover:bg-white/[0.03]"
         >
           <div className="flex items-center gap-2">
-            <span className={cx("w-9 shrink-0 font-mono text-[11px] font-bold", methodColor(entry.request.method))}>
-              {entry.request.method}
+            <span className={cx("w-9 shrink-0 font-mono text-[11px] font-bold", methodColor(requestTag(entry.request)))}>
+              {requestTag(entry.request)}
             </span>
             <span
               className={cx(
@@ -213,8 +213,8 @@ function SavedList() {
               {item.name}
             </div>
             <div className="mt-0.5 flex items-center gap-2">
-              <span className={cx("font-mono text-[10px] font-bold", methodColor(item.request.method))}>
-                {item.request.method}
+              <span className={cx("font-mono text-[10px] font-bold", methodColor(requestTag(item.request)))}>
+                {requestTag(item.request)}
               </span>
               <span className="truncate font-mono text-[11px] text-slate-400 dark:text-slate-500">
                 {item.request.url}

@@ -17,6 +17,9 @@ import type { StreamEvent } from "./lib/api";
 import type { McpPrompt, McpResource, McpTool } from "./lib/mcp";
 import { defaultRequest } from "./lib/samples";
 import { parseWsdlCollection } from "./lib/wsdlImport";
+import { callKind, decodeMessage, findMethod, fromBase64, toBase64, type Schema } from "./lib/protobuf";
+import { encodeText, ensureSchema, schemaSource } from "./lib/grpcSchemaStore";
+import { requestTag } from "./lib/format";
 import { parsePostman } from "./lib/postman";
 import { looksLikeHar, looksLikeInsomnia, parseHar, parseInsomnia } from "./lib/importers";
 import { parseOpenApi } from "./lib/openapi";
@@ -77,7 +80,10 @@ export type BuilderTab =
   | "body"
   | "scripts"
   | "network"
-  | "docs";
+  | "docs"
+  // gRPC requests:
+  | "message"
+  | "definition";
 export type ResponseTab =
   | "body"
   | "headers"
@@ -93,7 +99,41 @@ export type ResponseTab =
 export type BodyView = "pretty" | "raw" | "preview" | "tree";
 
 /** Protocol the request builder is driving. */
-export type RequestMode = "http" | "ws" | "sse" | "socketio" | "mcp" | "mqtt";
+export type RequestMode = "http" | "ws" | "sse" | "socketio" | "mcp" | "mqtt" | "grpc";
+
+export interface GrpcLogEntry {
+  id: number;
+  direction: "sent" | "received" | "info" | "error";
+  text: string;
+  /** Milliseconds since the call started. */
+  ms: number;
+  size?: number;
+  /** The raw message (base64) when it couldn't be decoded. */
+  raw?: string;
+}
+export interface GrpcState {
+  status: "idle" | "calling" | "streaming" | "done" | "error";
+  callId: string | null;
+  ownerTabId: string | null;
+  /** "package.Service/Method" */
+  method: string;
+  kind: "unary" | "server" | "client" | "bidi" | null;
+  inputType: string;
+  outputType: string;
+  log: GrpcLogEntry[];
+  headers: [string, string][];
+  trailers: [string, string][];
+  code: number | null;
+  statusName: string;
+  statusMessage: string;
+  ms: number | null;
+  open: { httpVersion: string; remoteAddr: string; tls: boolean; ms: number } | null;
+  /** The call couldn't start (bad JSON, unknown method, can't connect). */
+  error: string | null;
+  /** We sent our last message (End streaming). */
+  halfClosed: boolean;
+  startedAt: number;
+}
 
 export interface McpLogEntry {
   id: number;
@@ -221,6 +261,8 @@ export interface RunnerState {
   startedAt?: number;
   finishedAt?: number;
   stopped?: boolean;
+  /** Requests left out because they aren't HTTP (gRPC, WebSocket, MQTT…). */
+  excluded?: { name: string; tag: string }[];
 }
 
 /** A monitored endpoint or collection, run on a schedule while the app is open. */
@@ -441,6 +483,15 @@ interface State {
   /** Re-list tools, resources and prompts. */
   mcpRefresh: () => Promise<void>;
   mcpClearLog: () => void;
+
+  grpc: GrpcState;
+  /** Call the request's method (opens the stream for streaming methods). */
+  grpcInvoke: () => Promise<void>;
+  /** Client/bidi streaming: send the editor's message on the open stream. */
+  grpcSend: () => Promise<void>;
+  /** Client/bidi streaming: no more messages (the server can still reply). */
+  grpcEndStream: () => Promise<void>;
+  grpcCancel: () => Promise<void>;
   setRequestMode: (m: RequestMode) => void;
 
   // Request editing.
@@ -626,6 +677,16 @@ const freshRt = (): RealtimeState => ({
 });
 const RT_MSG_CAP = 500;
 let mcpEpoch = 0;
+let grpcEpoch = 0;
+let grpcSeq = 0;
+const freshGrpc = (): GrpcState => ({
+  status: "idle", callId: null, ownerTabId: null, method: "", kind: null, inputType: "", outputType: "", log: [], headers: [], trailers: [],
+  code: null, statusName: "", statusMessage: "", ms: null, open: null, error: null, halfClosed: false, startedAt: 0,
+});
+function grpcAppend(g: GrpcState, entry: Omit<GrpcLogEntry, "id" | "ms"> & { ms?: number }): GrpcLogEntry[] {
+  const next = [...g.log, { ...entry, id: ++grpcSeq, ms: entry.ms ?? (g.startedAt ? Date.now() - g.startedAt : 0) }];
+  return next.length > RT_MSG_CAP ? next.slice(next.length - RT_MSG_CAP) : next;
+}
 let mcpSeq = 0;
 const freshMcp = (): McpState => ({ status: "idle", connId: null, server: null, tools: [], resources: [], prompts: [], log: [], error: null, ownerTabId: null });
 function mcpAppend(log: McpLogEntry[], direction: McpLogEntry["direction"], text: string): McpLogEntry[] {
@@ -1064,12 +1125,13 @@ export const useStore = create<State>((set, get) => {
   }
   // The request's kind, as stored with it (absent/"" = HTTP).
   const modeOf = (r: HttpRequest): RequestMode =>
-    r.mode === "ws" || r.mode === "sse" || r.mode === "socketio" || r.mode === "mcp" || r.mode === "mqtt" ? r.mode : "http";
+    r.mode === "ws" || r.mode === "sse" || r.mode === "socketio" || r.mode === "mcp" || r.mode === "mqtt" || r.mode === "grpc" ? r.mode : "http";
   // Replacing the active tab's request ends any realtime connection that tab
   // owns, so a live socket never appears to belong to a different request.
   const dropOwnedRealtime = () => {
-    const { rt, mcp, activeTabId } = get();
+    const { rt, mcp, grpc, activeTabId } = get();
     if (mcp.connId && mcp.ownerTabId === activeTabId) void get().mcpDisconnect();
+    if (grpc.callId && grpc.ownerTabId === activeTabId) void get().grpcCancel();
     if (rt.connId && rt.ownerTabId === activeTabId) void get().rtDisconnect();
   };
 
@@ -1422,6 +1484,10 @@ export const useStore = create<State>((set, get) => {
         scopeLabel = `${col.name} · ${f.item.name}`;
       }
     }
+    // The runner sends HTTP requests; streams and calls run from their own tab.
+    const isHttpReq = (r: HttpRequest) => !r.mode || r.mode === "http";
+    const excluded = flat.filter((f) => !isHttpReq(f.request)).map((f) => ({ name: f.name, tag: requestTag(f.request) }));
+    flat = flat.filter((f) => isHttpReq(f.request));
     const prev = get().runnerState;
     set({
       runnerState: {
@@ -1431,6 +1497,7 @@ export const useStore = create<State>((set, get) => {
         collectionName: col.name,
         scopeLabel,
         items: flat.map((f) => ({ id: f.id, name: f.name, path: f.path, method: f.request.method, selected: true })),
+        excluded,
         // Keep the last options for the same collection (handy for reruns).
         options: prev && prev.collectionId === collectionId ? prev.options : { ...DEFAULT_RUN_OPTIONS },
         running: false,
@@ -1629,6 +1696,139 @@ export const useStore = create<State>((set, get) => {
 
   mcp: freshMcp(),
   mcpClearLog: () => set((s) => ({ mcp: { ...s.mcp, log: [] } })),
+
+  grpc: freshGrpc(),
+  grpcInvoke: async () => {
+    if (get().grpc.callId) await get().grpcCancel();
+    let request = get().request;
+    const owner = get().activeTabId;
+    const fail = (error: string) => {
+      set((s) => ({ grpc: { ...s.grpc, status: "error", error, callId: null, ownerTabId: owner, log: grpcAppend(s.grpc, { direction: "error", text: error }) } }));
+    };
+    const path = request.grpc?.method?.trim() ?? "";
+    if (!request.url.trim()) {
+      set({ grpc: { ...freshGrpc(), status: "error", ownerTabId: owner, error: "Enter the server address, like localhost:50051 or grpcs://api.example.com." } });
+      return;
+    }
+    if (!path) {
+      set({ grpc: { ...freshGrpc(), status: "error", ownerTabId: owner, error: "Pick a method to call." } });
+      return;
+    }
+    if (request.auth.kind === "inherit") {
+      const src = get().collectionSource;
+      const col = src ? get().collections.find((c) => c.id === src.collectionId) : undefined;
+      request = resolveRequestAuth(structuredClone(request), col, src?.itemId);
+    }
+    const my = ++grpcEpoch;
+    const startedAt = Date.now();
+    set({ grpc: { ...freshGrpc(), status: "calling", ownerTabId: owner, method: path, startedAt, log: [] } });
+    const vars = get().activeVars();
+    let schema: Schema;
+    try {
+      schema = await ensureSchema(request, vars);
+    } catch (e) {
+      if (my === grpcEpoch) fail(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    if (my !== grpcEpoch) return;
+    const m = findMethod(schema, path);
+    if (!m) {
+      fail(`${path} isn't in the ${schemaSource(request) === "proto" ? ".proto files" : "server's service list"}. Pick a method from the list.`);
+      return;
+    }
+    const kind = callKind(m);
+    set((s) => ({ grpc: { ...s.grpc, kind, inputType: m.input, outputType: m.output } }));
+    let first: Uint8Array | null = null;
+    if (kind === "unary" || kind === "server") {
+      try {
+        first = await encodeText(request.grpc?.message ?? "", m.input, schema, vars);
+      } catch (e) {
+        if (my === grpcEpoch) fail(e instanceof Error ? e.message : String(e));
+        return;
+      }
+    }
+    const channel = new api.Channel<api.GrpcEvent>();
+    channel.onmessage = (ev) => {
+      if (my !== grpcEpoch) return;
+      set((s) => {
+        const g = s.grpc;
+        if (ev.kind === "open") {
+          return { grpc: { ...g, open: ev, log: grpcAppend(g, { direction: "info", text: `Connected to ${ev.remoteAddr || request.url.trim()} over ${ev.httpVersion}${ev.tls ? " with TLS" : " (plaintext)"} in ${Math.round(ev.ms)} ms` }) } };
+        }
+        if (ev.kind === "headers") return { grpc: { ...g, headers: ev.metadata } };
+        if (ev.kind === "message") {
+          try {
+            const json = decodeMessage(schema, m.output, fromBase64(ev.data));
+            return { grpc: { ...g, log: grpcAppend(g, { direction: "received", text: JSON.stringify(json, null, 2), size: ev.size }) } };
+          } catch (err) {
+            return { grpc: { ...g, log: grpcAppend(g, { direction: "error", text: `A reply couldn't be read as ${m.output}: ${err instanceof Error ? err.message : String(err)}`, size: ev.size, raw: ev.data }) } };
+          }
+        }
+        const okEnd = ev.code === 0;
+        return {
+          grpc: {
+            ...g,
+            status: "done",
+            callId: null,
+            code: ev.code,
+            statusName: ev.status,
+            statusMessage: ev.message,
+            trailers: ev.trailers,
+            ms: ev.ms,
+            log: grpcAppend(g, { direction: okEnd ? "info" : "error", text: okEnd ? `Finished: ${ev.status}` : `${ev.code} ${ev.status}${ev.message ? `: ${ev.message}` : ""}` }),
+          },
+        };
+      });
+    };
+    try {
+      const deadline = kind === "unary" && request.timeoutMs > 0 ? request.timeoutMs : null;
+      const id = await api.grpcStart(request, vars, path, deadline, channel);
+      if (my !== grpcEpoch) {
+        void api.grpcCancel(id).catch(() => {});
+        return;
+      }
+      // The call may already be over (a fast unary reply arrives before this).
+      set((s) => (s.grpc.status === "done" ? {} : { grpc: { ...s.grpc, callId: id, status: kind === "client" || kind === "bidi" ? "streaming" : "calling" } }));
+      if (first) {
+        await api.grpcSend(id, toBase64(first)).catch(() => {});
+        // Show what went on the wire (fields left at their defaults aren't sent).
+        set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "sent", text: JSON.stringify(decodeMessage(schema, m.input, first!, { emitDefaults: false }), null, 2), size: first!.length }) } }));
+        await api.grpcEnd(id).catch(() => {});
+        set((s) => ({ grpc: { ...s.grpc, halfClosed: true } }));
+      }
+    } catch (e) {
+      if (my === grpcEpoch) fail(e instanceof Error ? e.message : String(e));
+    }
+  },
+  grpcSend: async () => {
+    const g = get().grpc;
+    if (!g.callId || g.halfClosed) return;
+    const request = get().request;
+    const vars = get().activeVars();
+    try {
+      const schema = await ensureSchema(request, vars);
+      const bytes = await encodeText(request.grpc?.message ?? "", g.inputType, schema, vars);
+      await api.grpcSend(g.callId, toBase64(bytes));
+      set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "sent", text: JSON.stringify(decodeMessage(schema, g.inputType, bytes, { emitDefaults: false }), null, 2), size: bytes.length }) } }));
+    } catch (e) {
+      set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "error", text: e instanceof Error ? e.message : String(e) }) } }));
+    }
+  },
+  grpcEndStream: async () => {
+    const g = get().grpc;
+    if (!g.callId || g.halfClosed) return;
+    await api.grpcEnd(g.callId).catch(() => {});
+    set((s) => ({ grpc: { ...s.grpc, halfClosed: true, log: grpcAppend(s.grpc, { direction: "info", text: "You ended the stream — waiting for the server to finish…" }) } }));
+  },
+  grpcCancel: async () => {
+    const g = get().grpc;
+    grpcEpoch++;
+    if (g.status !== "calling" && g.status !== "streaming") return;
+    if (g.callId) await api.grpcCancel(g.callId).catch(() => {});
+    set((s) => ({
+      grpc: { ...s.grpc, status: "done", callId: null, code: 1, statusName: "CANCELLED", statusMessage: "You cancelled the call.", ms: s.grpc.startedAt ? Date.now() - s.grpc.startedAt : null, log: grpcAppend(s.grpc, { direction: "error", text: "Cancelled" }) },
+    }));
+  },
   mcpConnect: async () => {
     await get().mcpDisconnect();
     let request = get().request;
@@ -1910,7 +2110,7 @@ export const useStore = create<State>((set, get) => {
             // Older tabs kept params outside the URL; mirror them into it.
             req = normalizeUrlParams(req);
             const mode: RequestMode =
-              d.requestMode === "ws" || d.requestMode === "sse" || d.requestMode === "socketio" || d.requestMode === "mcp" || d.requestMode === "mqtt" ? d.requestMode : "http";
+              d.requestMode === "ws" || d.requestMode === "sse" || d.requestMode === "socketio" || d.requestMode === "mcp" || d.requestMode === "mqtt" || d.requestMode === "grpc" ? d.requestMode : "http";
             req.mode = mode;
             // Restore the collection link only if it's well-formed.
             const cs = d.collectionSource;
@@ -2765,6 +2965,7 @@ export const useStore = create<State>((set, get) => {
     // Switching protocol tears down any live realtime connection.
     if (m !== get().requestMode && get().rt.connId) get().rtDisconnect();
     if (m !== get().requestMode && get().mcp.connId) void get().mcpDisconnect();
+    if (m !== get().requestMode && get().grpc.callId) void get().grpcCancel();
     // Mirror the mode onto the request itself so Save/collections store it and
     // a saved WebSocket/SSE request reopens in the same mode.
     get().updateTab(get().activeTabId, {

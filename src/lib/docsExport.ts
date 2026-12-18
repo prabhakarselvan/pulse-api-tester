@@ -4,7 +4,8 @@
 
 import type { Auth, Collection, CollectionItem, HttpRequest, KeyValue } from "./types";
 import { renderMarkdown } from "./markdown";
-import { toCurl } from "./codegen";
+import { toCurl, toGrpcurl } from "./codegen";
+import { requestTag } from "./format";
 import { redactCollection } from "./secrets";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -79,7 +80,7 @@ function bodyBlock(req: HttpRequest): string {
 
 function requestSection(it: CollectionItem, crumbs: string[], id: string): string {
   const req = it.request!;
-  const method = (req.mode === "ws" ? "WS" : req.mode === "sse" ? "SSE" : req.mode === "socketio" ? "IO" : req.method).toUpperCase();
+  const method = requestTag(req);
   const examples = (it.examples ?? [])
     .map(
       (ex) =>
@@ -87,9 +88,9 @@ function requestSection(it: CollectionItem, crumbs: string[], id: string): strin
     )
     .join("");
   let curl = "";
-  if (!req.mode || req.mode === "http") {
+  if (!req.mode || req.mode === "http" || req.mode === "grpc") {
     try {
-      curl = toCurl(req);
+      curl = req.mode === "grpc" ? toGrpcurl(req) : toCurl(req);
     } catch {
       curl = "";
     }
@@ -133,7 +134,7 @@ export function collectionDocsHtml(source: Collection, generatedAt = new Date())
       } else if (it.request) {
         count++;
         const id = uid([...crumbs, it.name].join("-"));
-        const m = (it.request.mode === "ws" ? "WS" : it.request.mode === "sse" ? "SSE" : it.request.mode === "socketio" ? "IO" : it.request.method).toUpperCase();
+        const m = requestTag(it.request);
         nav.push(`<li class="d${Math.min(depth, 4)}"><a href="#${id}"><span class="m m-${esc(m.toLowerCase())}">${esc(m)}</span>${esc(it.name || "(unnamed)")}</a></li>`);
         body.push(requestSection(it, crumbs, id));
       }

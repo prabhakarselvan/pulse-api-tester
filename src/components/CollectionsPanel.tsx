@@ -21,7 +21,7 @@ import { useStore, type ImportSummary } from "../store";
 import { readTextFile, fetchText, writeFile } from "../lib/api";
 import { backupToPostman, collectionToPostman, fileStem } from "../lib/postmanExport";
 import type { Auth, Collection, CollectionItem, KeyValue } from "../lib/types";
-import { methodColor } from "../lib/format";
+import { methodColor, requestTag } from "../lib/format";
 import { defaultAuth } from "../lib/samples";
 import { AuthEditor } from "./RequestPanel";
 import { CodeEditor } from "./CodeEditor";
@@ -880,8 +880,8 @@ function ItemRow({
         {isFolder ? (
           <Folder size={13} className="shrink-0 text-slate-400" />
         ) : (
-          <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(item.request?.method ?? "GET"))}>
-            {item.request?.method ?? "GET"}
+          <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(requestTag(item.request)))}>
+            {requestTag(item.request)}
           </span>
         )}
         <input
@@ -966,8 +966,8 @@ function ItemRow({
           className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-2 text-left transition hover:bg-slate-100 dark:hover:bg-white/[0.03]"
           title={item.request?.url}
         >
-          <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(item.request?.method ?? "GET"))}>
-            {item.request?.method ?? "GET"}
+          <span className={cx("w-9 shrink-0 font-mono text-[10px] font-bold", methodColor(requestTag(item.request)))}>
+            {requestTag(item.request)}
           </span>
           <span className="truncate text-xs text-slate-600 dark:text-slate-300">{item.name}</span>
         </button>

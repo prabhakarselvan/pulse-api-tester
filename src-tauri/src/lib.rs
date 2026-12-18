@@ -9,6 +9,7 @@ mod mock;
 mod mcp;
 mod mqtt;
 mod vault;
+mod grpc;
 
 use std::sync::Mutex;
 use store::Db;
@@ -62,6 +63,12 @@ pub fn run() {
             mqtt::mqtt_unsubscribe,
             mqtt::mqtt_publish,
             mqtt::mqtt_disconnect,
+            grpc::grpc_call,
+            commands::resolve_text,
+            grpc::grpc_start,
+            grpc::grpc_send,
+            grpc::grpc_end,
+            grpc::grpc_cancel,
             vault::vault_list,
             vault::vault_set,
             vault::vault_get,

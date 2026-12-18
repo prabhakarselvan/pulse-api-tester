@@ -4,8 +4,9 @@ import { kvMap, tabIsDirty, useStore, type BuilderTab } from "../store";
 import { paramsFromUrl, syncPathVariables, urlFromParams } from "../lib/urlParams";
 import type { Auth, CollectionItem, KeyValue, SavedEnvironment } from "../lib/types";
 import { methodColor, type BodyLang } from "../lib/format";
-import { GENERATORS, parseCurl } from "../lib/codegen";
+import { GENERATORS as ALL_GENERATORS, GRPC_GENERATORS, parseCurl } from "../lib/codegen";
 import { useMcpConnect } from "./McpPanel";
+import { GrpcDefinitionTab, GrpcMessageTab, GrpcMethodPicker, GrpcTlsToggle } from "./GrpcRequest";
 import { DEFAULT_REDIRECT, obtainToken, refreshIfExpired, tokenFields } from "../lib/oauth";
 import { inheritedAuthSource } from "../lib/authResolve";
 import { DYNAMIC_VARS, undefinedVars } from "../lib/vars";
@@ -91,6 +92,7 @@ export function RequestPanel() {
 
   const modeOptions: SegOption<typeof requestMode>[] = [
     { value: "http", label: "HTTP" },
+    { value: "grpc", label: "gRPC" },
     { value: "ws", label: "WebSocket" },
     { value: "sse", label: "SSE" },
     { value: "socketio", label: "Socket.IO" },
@@ -112,8 +114,15 @@ export function RequestPanel() {
     return () => window.removeEventListener("pulse:mcp-connect", go);
   }, []);
 
+  const isGrpc = requestMode === "grpc";
+  const grpcStatus = useStore((s) => (s.grpc.ownerTabId === s.activeTabId ? s.grpc.status : "idle"));
+  const grpcInvoke = useStore((s) => s.grpcInvoke);
+  const grpcCancel = useStore((s) => s.grpcCancel);
+  const grpcLive = grpcStatus === "calling" || grpcStatus === "streaming";
+
   const primaryAction = () => {
     if (isHttp) return send();
+    if (isGrpc) return grpcLive ? void grpcCancel() : void grpcInvoke();
     if (isMcp) return mcpLive ? void mcpDisconnect() : void mcpConnect();
     return rtLive ? rtDisconnect() : rtConnect();
   };
@@ -121,7 +130,23 @@ export function RequestPanel() {
   const enabledParams = request.queryParams.filter((p) => p.enabled && p.key).length;
   const enabledHeaders = request.headers.filter((h) => h.enabled && h.key).length;
 
-  const tabs: SegOption<BuilderTab>[] = [
+  const grpcTabs: SegOption<BuilderTab>[] = [
+    { value: "message", label: "Message" },
+    { value: "headers", label: "Metadata", badge: enabledHeaders || undefined },
+    { value: "auth", label: "Auth", badge: request.auth.kind !== "none" ? "•" : undefined },
+    { value: "definition", label: "Definition", badge: request.grpc?.source === "proto" ? (request.grpc.protoFiles?.length || undefined) : undefined },
+    { value: "network", label: "Network", badge: request.proxyUrl.trim() || request.clientCertPem.trim() ? "•" : undefined },
+    { value: "docs", label: "Docs", badge: request.description?.trim() ? "•" : undefined },
+  ];
+  // Each protocol shows its own tabs; a tab the protocol lacks falls back to its first.
+  const tab: BuilderTab = isGrpc
+    ? grpcTabs.some((t) => t.value === builderTab)
+      ? builderTab
+      : "message"
+    : builderTab === "message" || builderTab === "definition"
+      ? "params"
+      : builderTab;
+  const tabs: SegOption<BuilderTab>[] = isGrpc ? grpcTabs : [
     { value: "params", label: "Params", badge: enabledParams || undefined },
     mcpStdio
       ? { value: "headers", label: "Env", badge: (request.mcp?.env ?? []).filter((e) => e.enabled && e.key).length || undefined }
@@ -203,7 +228,8 @@ export function RequestPanel() {
               <option value="stdio">STDIO</option>
             </select>
           )}
-          {requestMode !== "ws" && requestMode !== "socketio" && requestMode !== "mqtt" && !isMcp && (
+          {isGrpc && <GrpcTlsToggle />}
+          {requestMode !== "ws" && requestMode !== "socketio" && requestMode !== "mqtt" && !isMcp && !isGrpc && (
             <MethodPicker
               value={request.method}
               onChange={(method) => patch({ method })}
@@ -244,6 +270,8 @@ export function RequestPanel() {
                 ? "wss://echo.websocket.org"
                 : requestMode === "mqtt"
                   ? "mqtt://test.mosquitto.org:1883"
+                  : isGrpc
+                  ? "localhost:50051 or grpcs://api.example.com"
                   : isMcp
                   ? mcpStdio
                     ? "npx -y @modelcontextprotocol/server-everything"
@@ -258,8 +286,23 @@ export function RequestPanel() {
             spellCheck={false}
             ariaLabel="Request URL"
           />
+          {isGrpc && <GrpcMethodPicker />}
         </div>
-        {isMcp ? (
+        {isGrpc ? (
+          <Button variant={grpcLive ? "subtle" : "primary"} onClick={() => primaryAction()} className="px-5" title={grpcLive ? "Stop the call" : "Call the method (⌘↵)"}>
+            {grpcStatus === "calling" ? (
+              <>
+                <Spinner className="h-4 w-4" /> Cancel
+              </>
+            ) : grpcLive ? (
+              <>Cancel</>
+            ) : (
+              <>
+                <Send size={15} /> Invoke
+              </>
+            )}
+          </Button>
+        ) : isMcp ? (
           <Button variant={mcpLive ? "subtle" : "primary"} onClick={() => primaryAction()} className="px-5">
             {mcpStatus === "connecting" ? (
               <>
@@ -320,13 +363,15 @@ export function RequestPanel() {
 
       {/* Builder tabs + request options */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Segmented options={tabs} value={builderTab} onChange={setBuilderTab} />
-        <RequestOptions />
+        <Segmented options={tabs} value={tab} onChange={setBuilderTab} />
+        {isGrpc ? <GrpcOptions /> : <RequestOptions />}
       </div>
 
       {/* Tab content */}
       <div className="min-h-0 flex-1 overflow-auto">
-        {builderTab === "params" && (
+        {tab === "message" && <GrpcMessageTab />}
+        {tab === "definition" && <GrpcDefinitionTab />}
+        {tab === "params" && (
           <div className="space-y-4">
             <KeyValueEditor
               items={request.queryParams}
@@ -346,7 +391,7 @@ export function RequestPanel() {
             )}
           </div>
         )}
-        {builderTab === "headers" && mcpStdio && (
+        {tab === "headers" && mcpStdio && (
           <div className="space-y-2">
             <p className="text-[11px] text-slate-400">
               Environment variables for the server process (API keys, config). <code>{"{{variables}}"}</code> work here. Set PATH if
@@ -362,7 +407,23 @@ export function RequestPanel() {
             />
           </div>
         )}
-        {builderTab === "headers" && !mcpStdio && (
+        {tab === "headers" && isGrpc && (
+          <div className="space-y-2">
+            <p className="text-[11px] text-slate-400">
+              Metadata sent with the call (gRPC headers). <code>{"{{variables}}"}</code> work here; keys ending in <code>-bin</code> take base64 values.
+            </p>
+            <KeyValueEditor
+              items={request.headers}
+              onChange={(headers) => patch({ headers })}
+              keyPlaceholder="key"
+              valuePlaceholder="value"
+              bulkEdit
+              descriptions
+              varSuggestions={varSuggestions}
+            />
+          </div>
+        )}
+        {tab === "headers" && !mcpStdio && !isGrpc && (
           <div>
             <AutoHeaders />
             <KeyValueEditor
@@ -377,11 +438,11 @@ export function RequestPanel() {
             />
           </div>
         )}
-        {builderTab === "auth" && <RequestAuthEditor />}
-        {builderTab === "body" && <BodyEditor />}
-        {builderTab === "scripts" && <ScriptsTab />}
-        {builderTab === "network" && <NetworkOptions />}
-        {builderTab === "docs" && (
+        {tab === "auth" && <RequestAuthEditor />}
+        {tab === "body" && <BodyEditor />}
+        {tab === "scripts" && <ScriptsTab />}
+        {tab === "network" && <NetworkOptions />}
+        {tab === "docs" && (
           <DocsEditor
             key={activeTabId}
             value={request.description ?? ""}
@@ -390,6 +451,33 @@ export function RequestPanel() {
           />
         )}
       </div>
+    </div>
+  );
+}
+
+/** gRPC call options: certificate checks and the deadline for unary calls. */
+function GrpcOptions() {
+  const request = useStore((s) => s.request);
+  const patch = useStore((s) => s.patch);
+  return (
+    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+      <label className="no-drag flex cursor-pointer items-center gap-1.5" title="Check the server's TLS certificate (turn off for self-signed certificates in development).">
+        <input type="checkbox" checked={request.verifyTls} onChange={(e) => patch({ verifyTls: e.target.checked })} className="h-3.5 w-3.5 cursor-pointer accent-indigo-500" />
+        Verify TLS
+      </label>
+      <label className="no-drag flex items-center gap-1.5" title="A unary call fails with DEADLINE_EXCEEDED after this long (sent to the server as grpc-timeout). Streams have no deadline.">
+        Deadline
+        <input
+          type="number"
+          min={1}
+          max={600}
+          value={Math.round((request.timeoutMs || 30000) / 1000)}
+          onChange={(e) => patch({ timeoutMs: Math.max(1, Math.min(600, Number(e.target.value) || 30)) * 1000 })}
+          aria-label="Deadline in seconds"
+          className="no-drag w-14 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-right text-xs text-slate-700 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-200"
+        />
+        s
+      </label>
     </div>
   );
 }
@@ -1506,6 +1594,7 @@ function ImportCurlControl() {
 
 function CopyAsControl() {
   const request = useStore((s) => s.request);
+  const GENERATORS = request.mode === "grpc" ? GRPC_GENERATORS : ALL_GENERATORS;
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   const [viewer, setViewer] = useState<string | null>(null);
@@ -1566,6 +1655,7 @@ const SNIPPET_LANG: Record<string, BodyLang> = { fetch: "javascript", axios: "ja
 /** Postman's code-snippet view: pick a language, read the code, copy it. */
 function CodeSnippetModal({ initial, onClose }: { initial: string; onClose: () => void }) {
   const request = useStore((s) => s.request);
+  const GENERATORS = request.mode === "grpc" ? GRPC_GENERATORS : ALL_GENERATORS;
   const [id, setId] = useState(initial);
   const [copied, setCopied] = useState(false);
   const gen = GENERATORS.find((g) => g.id === id) ?? GENERATORS[0];

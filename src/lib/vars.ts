@@ -119,6 +119,14 @@ function bodyRefs(into: Set<string>, body: Body) {
  *  in first-seen order. Only enabled params/headers are considered. */
 export function collectVarRefs(req: HttpRequest): string[] {
   const refs = new Set<string>();
+  if (req.mode === "grpc") {
+    // A gRPC call sends the address, metadata, auth and the message.
+    pushRefs(refs, req.url, req.proxyUrl);
+    for (const h of req.headers) if (h.enabled) pushRefs(refs, h.key, h.value);
+    pushRefs(refs, req.grpc?.message ?? "");
+    authRefs(refs, req.auth);
+    return [...refs];
+  }
   pushRefs(refs, req.url, req.proxyUrl);
   for (const q of req.queryParams) if (q.enabled) pushRefs(refs, q.key, q.value);
   for (const p of req.pathVariables ?? []) if (p.enabled) pushRefs(refs, p.value);

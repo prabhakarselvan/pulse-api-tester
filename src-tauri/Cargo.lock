@@ -2710,6 +2710,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures-util",
+ "h2",
  "hickory-resolver",
  "http",
  "http-body-util",

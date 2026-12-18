@@ -30,8 +30,38 @@ export function statusTone(status: number): Tone {
 }
 
 /** Tailwind text/bg classes per HTTP method, for the method pill. */
+/** The short tag before a request's name: its method, or its protocol. */
+export function requestTag(req: { method?: string; mode?: string } | undefined | null): string {
+  switch (req?.mode) {
+    case "ws":
+      return "WS";
+    case "sse":
+      return "SSE";
+    case "socketio":
+      return "IO";
+    case "mqtt":
+      return "MQTT";
+    case "mcp":
+      return "MCP";
+    case "grpc":
+      return "gRPC";
+    default:
+      return (req?.method || "GET").toUpperCase();
+  }
+}
+
 export function methodColor(method: string): string {
   switch (method.toUpperCase()) {
+    case "GRPC":
+      return "text-cyan-500";
+    case "WS":
+    case "SSE":
+    case "IO":
+      return "text-sky-400";
+    case "MQTT":
+      return "text-teal-400";
+    case "MCP":
+      return "text-fuchsia-400";
     case "GET":
       return "text-emerald-500";
     case "POST":

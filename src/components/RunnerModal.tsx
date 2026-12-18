@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -25,6 +25,17 @@ import { BodyPortal, Button, IconButton, Panel, Segmented, cx } from "./ui";
 export function RunnerModal() {
   const runner = useStore((s) => s.runnerState);
   const close = useStore((s) => s.closeRunner);
+  const open = !!runner;
+  const running = !!runner?.running;
+  // Escape closes the runner, like a click outside — but never stops a run.
+  useEffect(() => {
+    if (!open || running) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, running, close]);
   if (!runner) return null;
   return (
     <BodyPortal>
@@ -150,6 +161,12 @@ function RunSetup({ runner }: { runner: RunnerState }) {
               </div>
             ))}
           </div>
+          {!!runner.excluded?.length && (
+            <div className="mt-1.5 text-[11px] text-slate-500" title={runner.excluded.map((e) => `${e.tag} ${e.name}`).join("\n")}>
+              Not in this run: {runner.excluded.length} {runner.excluded.length === 1 ? "request that isn't" : "requests that aren't"} HTTP (
+              {[...new Set(runner.excluded.map((e) => e.tag))].join(", ")}) — run {runner.excluded.length === 1 ? "it" : "them"} from {runner.excluded.length === 1 ? "its" : "their"} own tab.
+            </div>
+          )}
         </section>
 
         <section className="space-y-4 overflow-auto text-xs text-slate-600 dark:text-slate-300">

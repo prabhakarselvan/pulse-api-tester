@@ -6,6 +6,7 @@ import { RequestPanel } from "./components/RequestPanel";
 import { ResponsePanel } from "./components/ResponsePanel";
 import { RealtimePanel } from "./components/RealtimePanel";
 import { McpPanel } from "./components/McpPanel";
+import { GrpcPanel } from "./components/GrpcPanel";
 import { RunnerModal } from "./components/RunnerModal";
 import { TabBar } from "./components/TabBar";
 import { ConsolePanel } from "./components/ConsolePanel";
@@ -61,6 +62,11 @@ export default function App() {
         e.preventDefault();
         if (s.requestMode === "http") {
           s.send();
+        } else if (s.requestMode === "grpc") {
+          const g = s.grpc.ownerTabId === s.activeTabId ? s.grpc : null;
+          // While a client/bidi stream is open, ⌘↵ sends the next message.
+          if (g?.status === "streaming" && !g.halfClosed) void s.grpcSend();
+          else if (g?.status !== "calling" && g?.status !== "streaming") void s.grpcInvoke();
         } else if (s.requestMode === "mcp") {
           const live = s.mcp.ownerTabId === s.activeTabId && (s.mcp.status === "open" || s.mcp.status === "connecting");
           if (live) void s.mcpDisconnect();
@@ -186,7 +192,7 @@ export default function App() {
             )}
           />
           <div className="min-h-0 min-w-0 flex-1">
-            {requestMode === "http" ? <ResponsePanel /> : requestMode === "mcp" ? <McpPanel /> : <RealtimePanel />}
+            {requestMode === "http" ? <ResponsePanel /> : requestMode === "mcp" ? <McpPanel /> : requestMode === "grpc" ? <GrpcPanel /> : <RealtimePanel />}
           </div>
           </div>
           {consoleOpen && <ConsolePanel />}

@@ -219,6 +219,24 @@ export const mcpConnect = (request: HttpRequest, variables: Record<string, strin
   invoke<{ id: string; server: Record<string, unknown> }>("mcp_connect", { request, variables: injectDynamicVars(request, variables), transport, env, onEvent });
 export const mcpRequest = (id: string, method: string, params?: unknown) => invoke<unknown>("mcp_request", { id, method, params: params ?? null });
 export const mcpClose = (id: string) => invoke<void>("mcp_close", { id });
+
+// gRPC: messages cross as base64 protobuf; the UI encodes/decodes them.
+export type GrpcEvent =
+  | { kind: "open"; httpVersion: string; remoteAddr: string; tls: boolean; ms: number }
+  | { kind: "headers"; metadata: [string, string][] }
+  | { kind: "message"; data: string; size: number; ms: number }
+  | { kind: "end"; code: number; status: string; message: string; trailers: [string, string][]; ms: number };
+/** One call that sends every message, half-closes, and collects the replies. */
+export const grpcCall = (request: HttpRequest, variables: Record<string, string>, path: string, messages: string[]) =>
+  invoke<{ events: GrpcEvent[] }>("grpc_call", { request, variables: injectDynamicVars(request, variables), path, messages });
+export const grpcStart = (request: HttpRequest, variables: Record<string, string>, path: string, deadlineMs: number | null, onEvent: Channel<GrpcEvent>) =>
+  invoke<string>("grpc_start", { request, variables: injectDynamicVars(request, variables), path, deadlineMs, onEvent });
+export const grpcSend = (id: string, data: string) => invoke<void>("grpc_send", { id, data });
+export const grpcEnd = (id: string) => invoke<void>("grpc_end", { id });
+export const grpcCancel = (id: string) => invoke<void>("grpc_cancel", { id });
+/** Resolve {{variables}} (environment, dynamic, vault) in text, as a send would. */
+export const resolveText = (text: string, variables: Record<string, string>) =>
+  invoke<string>("resolve_text", { text, variables: injectDynamicVars(text, variables) });
 /** Vault: secret names (values stay in the Keychain). */
 export const vaultList = () => invoke<{ names: string[]; storage: string }>("vault_list");
 export const vaultSet = (name: string, value: string) => invoke<void>("vault_set", { name, value });

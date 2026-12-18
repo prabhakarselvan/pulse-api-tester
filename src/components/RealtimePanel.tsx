@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Check, Copy, Info, Radio, Search, Send, Trash2, TriangleAlert } from "lucide-react";
+import { explainError } from "../lib/netErrors";
 import { useStore, type RequestMode, type RtMessage, type RtStatus } from "../store";
 import { formatBytes, formatMs } from "../lib/format";
 import { base64Bytes, encodeEvent, hexDump, hexToBase64, isBase64, parseArgs, parseSioPacket, SIO, sioNamespace, utf8OrNull } from "../lib/socketio";
@@ -12,11 +13,21 @@ const IDLE_RT = {
   open: null,
 };
 
-const PROTOCOL_LABEL: Record<RequestMode, string> = { http: "HTTP", ws: "WebSocket", sse: "SSE", socketio: "Socket.IO", mcp: "MCP", mqtt: "MQTT" };
+const PROTOCOL_LABEL: Record<RequestMode, string> = { http: "HTTP", ws: "WebSocket", sse: "SSE", socketio: "Socket.IO", mcp: "MCP", mqtt: "MQTT", grpc: "gRPC" };
 
 /** Ack ids this session sent, so an ACK can name its event. */
 const pendingAcks = new Map<number, string>();
 let ackSeq = 0;
+
+/** A connection error in plain words; the raw text is in the tooltip. */
+function ErrorText({ error, className }: { error: string; className?: string }) {
+  const ex = explainError(error);
+  return (
+    <span className={cx("truncate text-rose-500", className)} title={ex ? `${ex.hint}\n\n${error}` : error}>
+      {ex ? `${ex.title} ${ex.hint}` : error}
+    </span>
+  );
+}
 
 export function RealtimePanel() {
   const rtRaw = useStore((s) => s.rt);
@@ -387,7 +398,7 @@ function SendBox({ disabled }: { disabled: boolean }) {
             {f === "text" ? "Text" : f === "json" ? "JSON" : f === "base64" ? "Binary (Base64)" : "Binary (Hex)"}
           </button>
         ))}
-        {error && <span className="ml-2 truncate text-rose-500">{error}</span>}
+        {error && <ErrorText error={error} className="ml-2" />}
       </div>
       <div className="flex items-end gap-2">
         <textarea
@@ -454,7 +465,7 @@ function EmitBox({ disabled }: { disabled: boolean }) {
         <label className="flex cursor-pointer items-center gap-1" title="Treat a JSON array as several arguments instead of one">
           <input type="checkbox" checked={spread} onChange={(e) => setSpread(e.target.checked)} className="accent-indigo-500" /> Several arguments
         </label>
-        {error && <span className="truncate text-rose-500">{error}</span>}
+        {error && <ErrorText error={error} />}
       </div>
       <div className="flex items-end gap-2">
         <textarea
@@ -614,7 +625,7 @@ function PublishBox({ disabled }: { disabled: boolean }) {
             {f === "text" ? "Text" : f === "json" ? "JSON" : f === "base64" ? "Base64" : "Hex"}
           </button>
         ))}
-        {error && <span className="truncate text-rose-500">{error}</span>}
+        {error && <ErrorText error={error} />}
       </div>
       <div className="flex items-end gap-2">
         <textarea

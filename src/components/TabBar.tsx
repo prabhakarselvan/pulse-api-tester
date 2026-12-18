@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Copy, Plus, RotateCcw, X, XSquare } from "lucide-react";
 import { tabIsDirty, useStore } from "../store";
 import type { HttpRequest } from "../lib/types";
-import { methodColor } from "../lib/format";
+import { methodColor, requestTag } from "../lib/format";
 import { Spinner, cx, type MenuItem } from "./ui";
 
 function tabLabel(req: HttpRequest): string {
@@ -89,8 +89,8 @@ export function TabBar() {
                 : "border-transparent text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-white/[0.03]",
             )}
           >
-            <span className={cx("shrink-0 font-mono text-[10px] font-bold", methodColor(req.method))}>
-              {req.method}
+            <span className={cx("shrink-0 font-mono text-[10px] font-bold", methodColor(requestTag(req)))}>
+              {requestTag(req)}
             </span>
             <span className={cx("min-w-0 flex-1 truncate", dirty && "italic")}>{label}</span>
             {loading ? (
