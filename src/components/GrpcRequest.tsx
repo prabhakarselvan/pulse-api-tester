@@ -7,6 +7,7 @@ import { timeAgo } from "../lib/format";
 import type { HttpRequest, ProtoFile } from "../lib/types";
 import { CodeEditor } from "./CodeEditor";
 import { useVarIndex } from "./useVarIndex";
+import { grpcMessageCompletion } from "../lib/grpcComplete";
 import { AnchoredPanel, Button, Spinner, cx } from "./ui";
 
 const KIND_SHORT = { unary: "unary", server: "server stream", client: "client stream", bidi: "bidi stream" } as const;
@@ -212,6 +213,10 @@ export function GrpcMessageTab() {
   const kind = m ? callKind(m) : null;
   const message = request.grpc?.message ?? "";
   const [showFields, setShowFields] = useState(false);
+  // Field-name and enum completions follow the method's message type.
+  const completionTarget = useRef<{ schema: Schema; type: string } | null>(null);
+  completionTarget.current = m && entry.schema ? { schema: entry.schema, type: m.input } : null;
+  const completion = useMemo(() => [grpcMessageCompletion(() => completionTarget.current)], []);
   const setMessage = (v: string) => patch({ grpc: { ...useStore.getState().request.grpc, message: v } });
   const jsonError = useMemo(() => {
     if (!message.trim() || message.includes("{{")) return null;
@@ -273,7 +278,7 @@ export function GrpcMessageTab() {
         <pre className="max-h-48 overflow-auto rounded-md bg-slate-50 p-2 font-mono text-[11px] text-slate-600 dark:bg-white/[0.03] dark:text-slate-300">{describeMessage(entry.schema, m.input)}</pre>
       )}
       <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-slate-200 dark:border-white/[0.08]">
-        <CodeEditor value={message} onChange={setMessage} lang="json" placeholder={'{\n  "name": "value"\n}'} variables={varIndex} />
+        <CodeEditor value={message} onChange={setMessage} lang="json" placeholder={'{\n  "name": "value"\n}'} variables={varIndex} extraExtensions={completion} />
       </div>
       {jsonError && <div className="text-[11px] text-rose-500">{jsonError}</div>}
       {(kind === "client" || kind === "bidi") && (

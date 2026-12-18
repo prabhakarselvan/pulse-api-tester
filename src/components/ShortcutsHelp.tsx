@@ -6,7 +6,8 @@ const MOD =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || "") ? "⌘" : "Ctrl";
 
 const SHORTCUTS: [string, string][] = [
-  ["Send request", `${MOD} ↵`],
+  ["Send request · invoke gRPC · connect (WebSocket, MQTT…)", `${MOD} ↵`],
+  ["Send the next message on an open gRPC stream", `${MOD} ↵`],
   ["Save request", `${MOD} S`],
   ["Find (and replace, in editors)", `${MOD} F`],
   ["New tab", `${MOD} T`],
