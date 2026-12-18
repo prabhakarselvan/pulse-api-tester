@@ -219,6 +219,12 @@ export const mcpConnect = (request: HttpRequest, variables: Record<string, strin
   invoke<{ id: string; server: Record<string, unknown> }>("mcp_connect", { request, variables: injectDynamicVars(request, variables), transport, env, onEvent });
 export const mcpRequest = (id: string, method: string, params?: unknown) => invoke<unknown>("mcp_request", { id, method, params: params ?? null });
 export const mcpClose = (id: string) => invoke<void>("mcp_close", { id });
+/** Vault: secret names (values stay in the Keychain). */
+export const vaultList = () => invoke<{ names: string[]; storage: string }>("vault_list");
+export const vaultSet = (name: string, value: string) => invoke<void>("vault_set", { name, value });
+/** Reveal one value. */
+export const vaultGet = (name: string) => invoke<string>("vault_get", { name });
+export const vaultDelete = (name: string) => invoke<void>("vault_delete", { name });
 /** A system notification (macOS Notification Center). */
 export const notify = (title: string, body: string) => invoke<void>("notify", { title, body });
 /** Small UI preferences kept in the app database (namespaced on the backend). */

@@ -8,6 +8,7 @@ mod visualizer;
 mod mock;
 mod mcp;
 mod mqtt;
+mod vault;
 
 use std::sync::Mutex;
 use store::Db;
@@ -61,6 +62,10 @@ pub fn run() {
             mqtt::mqtt_unsubscribe,
             mqtt::mqtt_publish,
             mqtt::mqtt_disconnect,
+            vault::vault_list,
+            vault::vault_set,
+            vault::vault_get,
+            vault::vault_delete,
             mock::mock_start,
             mock::mock_stop,
             mock::mock_status,

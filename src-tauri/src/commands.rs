@@ -1055,6 +1055,9 @@ fn apply_vars(s: &str, vars: &HashMap<String, String>) -> String {
             // The frontend generates most dynamic values (src/lib/dynamic.ts)
             // and passes them in `vars`; built-ins cover paths that don't.
             vars.get(key).cloned().or_else(|| dynamic_var(key))
+        } else if let Some(name) = key.trim().strip_prefix("vault:") {
+            // Vault secrets come from the Keychain, never from `vars`.
+            crate::vault::lookup(name.trim())
         } else if !key.is_empty() && !key.contains("{{") {
             vars.get(key).cloned()
         } else {

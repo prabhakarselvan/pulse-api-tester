@@ -6,7 +6,7 @@
 import type { KeyValue } from "./types";
 import { DYNAMIC_VARS } from "./dynamic";
 
-export type VarScopeKind = "global" | "collection" | "environment" | "session" | "dynamic";
+export type VarScopeKind = "global" | "collection" | "environment" | "session" | "dynamic" | "vault";
 
 export interface VarInfo {
   name: string;
@@ -32,6 +32,8 @@ export function buildVarIndex(input: {
   collection?: { name: string; variables?: KeyValue[] };
   environment?: { name: string; variables: KeyValue[] };
   session?: Record<string, string>;
+  /** Vault secret names: referenced as {{vault:name}}; values never reach the UI. */
+  vault?: string[];
 }): VarIndex {
   const map = new Map<string, VarInfo>();
   const put = (list: KeyValue[] | undefined, kind: VarScopeKind, source: string) => {
@@ -46,6 +48,9 @@ export function buildVarIndex(input: {
     for (const [k, v] of Object.entries(input.session ?? {})) {
       map.set(k, { name: k, value: v, kind: "session", source: "Session (no environment selected)" });
     }
+  for (const n of input.vault ?? []) {
+    map.set(`vault:${n}`, { name: `vault:${n}`, value: "", kind: "vault", source: "Vault (Keychain)", secret: true });
+  }
   return {
     names: [...map.keys()].sort((a, b) => a.localeCompare(b)),
     get(name) {
@@ -70,6 +75,7 @@ export const SCOPE_LABEL: Record<VarScopeKind, string> = {
   environment: "Environment",
   session: "Session",
   dynamic: "Dynamic",
+  vault: "Vault",
 };
 
 /** How well `name` answers what was typed after `{{` — lower is better, null

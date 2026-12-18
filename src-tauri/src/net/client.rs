@@ -2070,8 +2070,9 @@ mod tests {
             let body = format!("{line} | {host}");
             let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
         });
-        let mut req: HttpRequest = serde_json::from_str(r#"{"url":"http://localhost/v1.43/containers/json?all=1"}"#).unwrap();
-        req.unix_socket = path.to_string_lossy().to_string();
+        // The frontend sends the field as "unixSocket".
+        let mut req: HttpRequest = serde_json::from_str(&format!(r#"{{"url":"http://localhost/v1.43/containers/json?all=1","unixSocket":"{}"}}"#, path.display())).unwrap();
+        assert_eq!(req.unix_socket, path.to_string_lossy());
         let res = execute(req.clone()).await.expect("unix socket request");
         assert_eq!(res.status, 200);
         assert_eq!(res.body, "GET /v1.43/containers/json?all=1 HTTP/1.1 | host: localhost");

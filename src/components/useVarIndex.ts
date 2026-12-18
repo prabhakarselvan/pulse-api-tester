@@ -10,6 +10,7 @@ export function useVarIndex(): VarIndex {
   const scriptVars = useStore((s) => s.scriptVars);
   const collections = useStore((s) => s.collections);
   const sourceId = useStore((s) => s.collectionSource?.collectionId);
+  const vault = useStore((s) => s.vaultNames);
   return useMemo(() => {
     const env = envs.find((e) => e.id === activeEnvId);
     const col = sourceId ? collections.find((c) => c.id === sourceId) : undefined;
@@ -18,6 +19,7 @@ export function useVarIndex(): VarIndex {
       collection: col ? { name: col.name, variables: col.variables } : undefined,
       environment: env ? { name: env.name, variables: env.variables } : undefined,
       session: scriptVars,
+      vault,
     });
-  }, [globals, envs, activeEnvId, scriptVars, collections, sourceId]);
+  }, [globals, envs, activeEnvId, scriptVars, collections, sourceId, vault]);
 }

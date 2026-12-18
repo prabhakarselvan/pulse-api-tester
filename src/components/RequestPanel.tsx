@@ -70,13 +70,16 @@ export function RequestPanel() {
     : undefined;
   // Everything a {{name}} can resolve to here: globals < collection <
   // environment (or the session scope when no environment is selected).
+  const vaultNames = useStore((s) => s.vaultNames);
   const varMap = useMemo(
     () => ({
       ...kvMap(globals),
       ...kvMap(sourceCollection?.variables),
       ...(activeEnv ? kvMap(activeEnv.variables) : scriptVars),
+      // {{vault:name}} resolves from the Keychain at send time.
+      ...Object.fromEntries(vaultNames.map((n) => [`vault:${n}`, "••••"])),
     }),
-    [globals, sourceCollection, activeEnv, scriptVars],
+    [globals, sourceCollection, activeEnv, scriptVars, vaultNames],
   );
   const undef = useMemo(() => undefinedVars(request, varMap), [request, varMap]);
   // Names offered by the URL `{{…}}` autocomplete: env/script vars + dynamics.
@@ -1109,8 +1112,17 @@ function UndefinedVarBar({ names, activeEnv }: { names: string[]; activeEnv?: Sa
     }
   }, [editing]);
 
+  const setVaultSecret = useStore((s) => s.setVaultSecret);
+  const isVault = (n: string) => n.startsWith("vault:");
   const save = async () => {
     if (!editing) return;
+    // A {{vault:name}} reference is fixed by adding the secret to the Vault
+    // (Keychain), never by writing it into an environment.
+    if (isVault(editing)) {
+      await setVaultSecret(editing.slice(6).trim(), val);
+      setEditing(null);
+      return;
+    }
     const upsert = (list: KeyValue[]) => {
       const vars = list.slice();
       const idx = vars.findIndex((v) => v.key === editing);
@@ -1137,7 +1149,9 @@ function UndefinedVarBar({ names, activeEnv }: { names: string[]; activeEnv?: Sa
               if (e.key === "Enter") save();
               else if (e.key === "Escape") setEditing(null);
             }}
-            placeholder="value"
+            placeholder={isVault(editing) ? "secret value (saved in the Keychain)" : "value"}
+            type={isVault(editing) ? "password" : "text"}
+            autoComplete="off"
             className="min-w-0 flex-1 rounded border border-amber-400/60 bg-white/70 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 outline-none dark:bg-black/20 dark:text-slate-100"
           />
           <button
@@ -1174,7 +1188,7 @@ function UndefinedVarBar({ names, activeEnv }: { names: string[]; activeEnv?: Sa
               <button
                 key={n}
                 onClick={() => setEditing(n)}
-                title={`Define ${n} in ${target}`}
+                title={isVault(n) ? `Add ${n.slice(6)} to the Vault (Keychain)` : `Define ${n} in ${target}`}
                 className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono underline-offset-2 hover:bg-amber-500/25 hover:underline"
               >
                 {`{{${n}}}`}

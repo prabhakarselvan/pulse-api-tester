@@ -460,6 +460,12 @@ interface State {
   /** Save the active request where it already lives (its collection item or
    *  Saved entry). Returns false when it has no home yet (needs Save as). */
   saveInPlace: () => Promise<boolean>;
+  /** Vault secret names ({{vault:name}}); values stay in the Keychain. */
+  vaultNames: string[];
+  vaultStorage: string;
+  refreshVault: () => Promise<void>;
+  setVaultSecret: (name: string, value: string) => Promise<void>;
+  deleteVaultSecret: (name: string) => Promise<void>;
   /** Save requests that already have a home automatically after edits. */
   autosave: boolean;
   setAutosave: (on: boolean) => void;
@@ -1879,6 +1885,7 @@ export const useStore = create<State>((set, get) => {
   },
 
   init: async () => {
+    void get().refreshVault();
     void api
       .getUiPref("autosave")
       .then((v) => set({ autosave: v === "1" }))
@@ -2056,6 +2063,25 @@ export const useStore = create<State>((set, get) => {
       return true;
     }
     return false;
+  },
+
+  vaultNames: [],
+  vaultStorage: "",
+  refreshVault: async () => {
+    try {
+      const v = await api.vaultList();
+      set({ vaultNames: v.names, vaultStorage: v.storage });
+    } catch {
+      /* no vault */
+    }
+  },
+  setVaultSecret: async (name, value) => {
+    await api.vaultSet(name, value);
+    await get().refreshVault();
+  },
+  deleteVaultSecret: async (name) => {
+    await api.vaultDelete(name);
+    await get().refreshVault();
   },
 
   autosave: false,

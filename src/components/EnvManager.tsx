@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Download, Eye, EyeOff, Globe, Layers, Plus, Trash2, Upload } from "lucide-react";
+import { Check, Download, Eye, EyeOff, Globe, Layers, Plus, Trash2, Upload, KeyRound } from "lucide-react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { useStore } from "../store";
 import * as api from "../lib/api";
@@ -8,6 +8,7 @@ import { environmentToPostman, fileStem, globalsToPostman } from "../lib/postman
 import { redactEnvironment, redactVariables, scanEnvironment, scanVariables } from "../lib/secrets";
 import { useSecretGuard } from "./SecretGuard";
 import { UndoDeleteBar } from "./Trash";
+import { VaultEditor } from "./Vault";
 import {
   AnchoredPanel,
   BodyPortal,
@@ -133,6 +134,8 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
   const [editing, setEditing] = useState<SavedEnvironment | null>(envs[0] ?? null);
   // Non-null while the Globals entry is selected.
   const [globalsDraft, setGlobalsDraft] = useState<KeyValue[] | null>(envs.length ? null : structuredClone(globals));
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const vaultNames = useStore((s) => s.vaultNames);
   const [savedNote, setSavedNote] = useState(false);
 
   const flashSaved = () => {
@@ -251,6 +254,7 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
                 </IconButton>
                 <IconButton
                   onClick={() => {
+                    setVaultOpen(false);
                     setGlobalsDraft(null);
                     setEditing(blankEnv());
                   }}
@@ -263,6 +267,21 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
             <div className="min-h-0 flex-1 overflow-auto">
               <button
                 onClick={() => {
+                  setVaultOpen(true);
+                  setEditing(null);
+                  setGlobalsDraft(null);
+                }}
+                className={cx(
+                  "flex w-full items-center gap-1.5 border-b border-slate-100 px-3 py-2 text-left text-xs transition dark:border-white/[0.05]",
+                  vaultOpen ? "bg-indigo-500/10 text-indigo-500" : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.04]",
+                )}
+              >
+                <KeyRound size={12} className="shrink-0" /> Vault
+                <span className="ml-auto text-[10px] text-slate-400">{vaultNames.length || ""}</span>
+              </button>
+              <button
+                onClick={() => {
+                  setVaultOpen(false);
                   setEditing(null);
                   setGlobalsDraft(structuredClone(globals));
                 }}
@@ -280,12 +299,13 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
                 <button
                   key={e.id}
                   onClick={() => {
+                    setVaultOpen(false);
                     setGlobalsDraft(null);
                     setEditing(structuredClone(e));
                   }}
                   className={cx(
                     "block w-full truncate px-3 py-2 text-left text-xs transition",
-                    !globalsDraft && editing?.id === e.id
+                    !globalsDraft && !vaultOpen && editing?.id === e.id
                       ? "bg-indigo-500/10 text-indigo-500"
                       : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.04]",
                   )}
@@ -313,7 +333,9 @@ export function EnvManagerModal({ onClose }: { onClose: () => void }) {
 
           {/* editor */}
           <main className="flex min-w-0 flex-1 flex-col p-4">
-            {globalsDraft ? (
+            {vaultOpen ? (
+              <VaultEditor />
+            ) : globalsDraft ? (
               <div className="flex min-h-0 flex-1 flex-col gap-3">
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">Globals</span>
