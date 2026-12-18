@@ -679,6 +679,10 @@ const RT_MSG_CAP = 500;
 let mcpEpoch = 0;
 let grpcEpoch = 0;
 let grpcSeq = 0;
+/** The open call's schema, so stream sends don't look it up again. */
+let grpcCallSchema: Schema | null = null;
+/** Sends and End on a stream go out in the order they were asked for. */
+let grpcQueue: Promise<void> = Promise.resolve();
 const freshGrpc = (): GrpcState => ({
   status: "idle", callId: null, ownerTabId: null, method: "", kind: null, inputType: "", outputType: "", log: [], headers: [], trailers: [],
   code: null, statusName: "", statusMessage: "", ms: null, open: null, error: null, halfClosed: false, startedAt: 0,
@@ -1131,7 +1135,7 @@ export const useStore = create<State>((set, get) => {
   const dropOwnedRealtime = () => {
     const { rt, mcp, grpc, activeTabId } = get();
     if (mcp.connId && mcp.ownerTabId === activeTabId) void get().mcpDisconnect();
-    if (grpc.callId && grpc.ownerTabId === activeTabId) void get().grpcCancel();
+    if ((grpc.status === "calling" || grpc.status === "streaming") && grpc.ownerTabId === activeTabId) void get().grpcCancel();
     if (rt.connId && rt.ownerTabId === activeTabId) void get().rtDisconnect();
   };
 
@@ -1746,7 +1750,10 @@ export const useStore = create<State>((set, get) => {
         if (my === grpcEpoch) fail(e instanceof Error ? e.message : String(e));
         return;
       }
+      if (my !== grpcEpoch) return; // cancelled while the message was being prepared
     }
+    grpcCallSchema = schema;
+    grpcQueue = Promise.resolve();
     const channel = new api.Channel<api.GrpcEvent>();
     channel.onmessage = (ev) => {
       if (my !== grpcEpoch) return;
@@ -1791,10 +1798,11 @@ export const useStore = create<State>((set, get) => {
       set((s) => (s.grpc.status === "done" ? {} : { grpc: { ...s.grpc, callId: id, status: kind === "client" || kind === "bidi" ? "streaming" : "calling" } }));
       if (first) {
         await api.grpcSend(id, toBase64(first)).catch(() => {});
+        if (my !== grpcEpoch) return;
         // Show what went on the wire (fields left at their defaults aren't sent).
         set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "sent", text: JSON.stringify(decodeMessage(schema, m.input, first!, { emitDefaults: false }), null, 2), size: first!.length }) } }));
         await api.grpcEnd(id).catch(() => {});
-        set((s) => ({ grpc: { ...s.grpc, halfClosed: true } }));
+        if (my === grpcEpoch) set((s) => ({ grpc: { ...s.grpc, halfClosed: true } }));
       }
     } catch (e) {
       if (my === grpcEpoch) fail(e instanceof Error ? e.message : String(e));
@@ -1803,22 +1811,42 @@ export const useStore = create<State>((set, get) => {
   grpcSend: async () => {
     const g = get().grpc;
     if (!g.callId || g.halfClosed) return;
+    const my = grpcEpoch;
+    const callId = g.callId;
     const request = get().request;
+    const text = request.grpc?.message ?? "";
     const vars = get().activeVars();
-    try {
-      const schema = await ensureSchema(request, vars);
-      const bytes = await encodeText(request.grpc?.message ?? "", g.inputType, schema, vars);
-      await api.grpcSend(g.callId, toBase64(bytes));
-      set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "sent", text: JSON.stringify(decodeMessage(schema, g.inputType, bytes, { emitDefaults: false }), null, 2), size: bytes.length }) } }));
-    } catch (e) {
-      set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "error", text: e instanceof Error ? e.message : String(e) }) } }));
-    }
+    // Queued, so a later Send or End can't overtake this one.
+    const run = grpcQueue.then(async () => {
+      if (my !== grpcEpoch) return;
+      try {
+        const schema = grpcCallSchema ?? (await ensureSchema(request, vars));
+        const bytes = await encodeText(text, g.inputType, schema, vars);
+        if (my !== grpcEpoch) return;
+        await api.grpcSend(callId, toBase64(bytes));
+        if (my !== grpcEpoch) return;
+        set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "sent", text: JSON.stringify(decodeMessage(schema, g.inputType, bytes, { emitDefaults: false }), null, 2), size: bytes.length }) } }));
+      } catch (e) {
+        if (my === grpcEpoch) set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "error", text: e instanceof Error ? e.message : String(e) }) } }));
+      }
+    });
+    grpcQueue = run;
+    await run;
   },
   grpcEndStream: async () => {
     const g = get().grpc;
     if (!g.callId || g.halfClosed) return;
-    await api.grpcEnd(g.callId).catch(() => {});
-    set((s) => ({ grpc: { ...s.grpc, halfClosed: true, log: grpcAppend(s.grpc, { direction: "info", text: "You ended the stream — waiting for the server to finish…" }) } }));
+    const my = grpcEpoch;
+    const callId = g.callId;
+    // No more sends from here; the End waits for the ones already queued.
+    set((s) => ({ grpc: { ...s.grpc, halfClosed: true } }));
+    const run = grpcQueue.then(async () => {
+      if (my !== grpcEpoch) return;
+      await api.grpcEnd(callId).catch(() => {});
+      if (my === grpcEpoch) set((s) => ({ grpc: { ...s.grpc, log: grpcAppend(s.grpc, { direction: "info", text: "You ended the stream — waiting for the server to finish…" }) } }));
+    });
+    grpcQueue = run;
+    await run;
   },
   grpcCancel: async () => {
     const g = get().grpc;
@@ -1946,6 +1974,13 @@ export const useStore = create<State>((set, get) => {
   },
   closeTab: (id) => {
     bumpToken(id); // drop any in-flight result for the closed tab
+    // A connection or call belongs to its tab: closing the tab ends it.
+    {
+      const { rt, mcp, grpc } = get();
+      if (grpc.ownerTabId === id && (grpc.status === "calling" || grpc.status === "streaming")) void get().grpcCancel();
+      if (mcp.ownerTabId === id && mcp.connId) void get().mcpDisconnect();
+      if (rt.ownerTabId === id && rt.connId) void get().rtDisconnect();
+    }
     const committed = commitActive();
     const wasActive = id === get().activeTabId;
     const idx = committed.findIndex((t) => t.id === id);
@@ -2965,7 +3000,7 @@ export const useStore = create<State>((set, get) => {
     // Switching protocol tears down any live realtime connection.
     if (m !== get().requestMode && get().rt.connId) get().rtDisconnect();
     if (m !== get().requestMode && get().mcp.connId) void get().mcpDisconnect();
-    if (m !== get().requestMode && get().grpc.callId) void get().grpcCancel();
+    if (m !== get().requestMode && (get().grpc.status === "calling" || get().grpc.status === "streaming")) void get().grpcCancel();
     // Mirror the mode onto the request itself so Save/collections store it and
     // a saved WebSocket/SSE request reopens in the same mode.
     get().updateTab(get().activeTabId, {

@@ -16,6 +16,8 @@ export interface SchemaEntry {
   at?: number;
   /** Remembered from an earlier session — not re-read from the server yet. */
   cached?: boolean;
+  /** We already tried to re-read it this session (and it failed): don't retry on every call. */
+  checked?: boolean;
 }
 
 const entries = new Map<string, SchemaEntry>();
@@ -39,9 +41,28 @@ function fnv(s: string): string {
 
 export const schemaSource = (req: HttpRequest): "reflection" | "proto" => (req.grpc?.source === "proto" ? "proto" : "reflection");
 
-export function schemaKey(req: HttpRequest): string {
-  if (schemaSource(req) === "proto") return `proto:${fnv(JSON.stringify(req.grpc?.protoFiles ?? []))}`;
-  return `reflect:${req.url.trim().toLowerCase()}`;
+/** Fill in {{name}} from `vars` (other references stay as they are). */
+export function fillVars(text: string, vars: Record<string, string>): string {
+  return text.replace(/\{\{\s*([^{}$][^{}]*?)\s*\}\}/g, (all, name: string) => (Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : all));
+}
+
+// The files' key, worked out once per (immutable) list.
+const fileKeys = new WeakMap<ProtoFile[], string>();
+const EMPTY_FILES: ProtoFile[] = [];
+
+/** The cache key: the files, or the server address with variables filled in
+ *  (so {{host}} in dev and prod don't share a definition). */
+export function schemaKey(req: HttpRequest, url = req.url): string {
+  if (schemaSource(req) === "proto") {
+    const files = req.grpc?.protoFiles ?? EMPTY_FILES;
+    let k = fileKeys.get(files);
+    if (!k) {
+      k = `proto:${fnv(JSON.stringify(files))}`;
+      fileKeys.set(files, k);
+    }
+    return k;
+  }
+  return `reflect:${url.trim().toLowerCase()}`;
 }
 
 /** Build a schema from saved files: .proto text and compiled descriptor sets. */
@@ -99,7 +120,8 @@ async function restore(key: string, url: string) {
 
 /** The schema for this request: from the saved files, or by asking the server. */
 export async function ensureSchema(req: HttpRequest, vars: Record<string, string>, force = false): Promise<Schema> {
-  const key = schemaKey(req);
+  const url = fillVars(req.url, vars);
+  const key = schemaKey(req, url);
   if (schemaSource(req) === "proto") {
     if (force) entries.delete(key);
     const e = snapshot(key, req);
@@ -107,7 +129,7 @@ export async function ensureSchema(req: HttpRequest, vars: Record<string, string
     throw new Error(e.error ?? "The .proto files couldn't be read.");
   }
   const hit = entries.get(key);
-  if (hit?.schema && !force && !hit.cached) return hit.schema;
+  if (hit?.schema && !force && (!hit.cached || hit.checked)) return hit.schema;
   const running = pending.get(key);
   if (running) return running;
   if (!req.url.trim()) throw new Error("Enter the server address first, like localhost:50051.");
@@ -131,13 +153,13 @@ export async function ensureSchema(req: HttpRequest, vars: Record<string, string
       const at = Date.now();
       entries.set(key, { status: "ready", source: "reflection", schema, at });
       const blob = JSON.stringify({ at, files: files.map(toBase64) });
-      if (blob.length < 2_000_000) void api.setUiPref(reflectionPrefKey(req.url), blob).catch(() => {});
+      if (blob.length < 2_000_000) void api.setUiPref(reflectionPrefKey(url), blob).catch(() => {});
       return schema;
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
       // Keep a remembered definition usable when the server can't be reached.
       if (prev?.schema && !force) {
-        entries.set(key, { ...prev, status: "ready" });
+        entries.set(key, { ...prev, status: "ready", checked: true });
         return prev.schema;
       }
       entries.set(key, { status: "error", source: "reflection", error, schema: prev?.schema, at: prev?.at, cached: prev?.cached });
@@ -151,13 +173,14 @@ export async function ensureSchema(req: HttpRequest, vars: Record<string, string
   return run;
 }
 
-/** Subscribe a component to this request's schema. */
-export function useGrpcSchema(req: HttpRequest): SchemaEntry & { key: string } {
-  const key = schemaKey(req);
+/** Subscribe a component to this request's schema. `url` is the address
+ *  with variables filled in. */
+export function useGrpcSchema(req: HttpRequest, url: string): SchemaEntry & { key: string } {
+  const key = schemaKey(req, url);
   const entry = useSyncExternalStore(subscribe, () => snapshot(key, req));
   useEffect(() => {
-    if (key.startsWith("reflect:")) void restore(key, req.url);
-  }, [key, req.url]);
+    if (key.startsWith("reflect:")) void restore(key, url);
+  }, [key, url]);
   return { ...entry, key };
 }
 

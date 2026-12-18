@@ -17,7 +17,7 @@ const RULES: [RegExp, Explained][] = [
     },
   ],
   [
-    /certificate expired|\bExpired\b|CertExpired/i,
+    /certificate (has )?expired|invalid peer certificate: Expired|CertExpired/i,
     { title: "The server's certificate has expired.", hint: "Tell the server's owners. To test anyway, turn off Verify TLS." },
   ],
   [
@@ -42,7 +42,7 @@ const RULES: [RegExp, Explained][] = [
     },
   ],
   [
-    /proxy/i,
+    /proxy connect|connecting to proxy|to proxy\b|via proxy|proxy (refused|returned|responded|closed|authentication|error)/i,
     {
       title: "The proxy refused or couldn't make the connection.",
       hint: "Check the proxy in Settings → Proxy (or the Network tab), or try without it.",

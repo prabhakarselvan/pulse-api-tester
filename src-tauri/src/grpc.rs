@@ -112,7 +112,8 @@ pub fn parse_target(raw: &str) -> Result<(Url, bool), String> {
     if authority.is_empty() {
         return Err("The server address has no host.".into());
     }
-    let probe = Url::parse(&format!("http://{authority}")).map_err(|e| format!("That server address isn't valid: {e}"))?;
+    // A scheme without a default port, so an explicit :80 or :443 is kept.
+    let probe = Url::parse(&format!("grpc://{authority}")).map_err(|e| format!("That server address isn't valid: {e}"))?;
     let port = probe.port();
     let tls = tls.unwrap_or(port.is_none() || port == Some(443));
     let scheme = if tls { "https" } else { "http" };
@@ -162,7 +163,7 @@ pub fn frame(msg: &[u8]) -> Bytes {
 }
 
 /// Take one whole message off the front of `buf` (None until it's complete).
-pub fn take_message(buf: &mut BytesMut, encoding: &str) -> Result<Option<Vec<u8>>, String> {
+pub fn take_message(buf: &mut BytesMut, encoding: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
     if buf.len() < 5 {
         return Ok(None);
     }
@@ -177,13 +178,17 @@ pub fn take_message(buf: &mut BytesMut, encoding: &str) -> Result<Option<Vec<u8>
         return Ok(Some(payload));
     }
     let mut out = Vec::new();
+    let cap = limit as u64 + 1;
     let read = match encoding {
-        "gzip" => flate2::read::GzDecoder::new(&payload[..]).take(256 * 1024 * 1024).read_to_end(&mut out),
-        "deflate" => flate2::read::ZlibDecoder::new(&payload[..]).take(256 * 1024 * 1024).read_to_end(&mut out),
+        "gzip" => flate2::read::GzDecoder::new(&payload[..]).take(cap).read_to_end(&mut out),
+        "deflate" => flate2::read::ZlibDecoder::new(&payload[..]).take(cap).read_to_end(&mut out),
         "" | "identity" => return Err("The server sent a compressed message without saying how it was compressed.".into()),
         other => return Err(format!("The server compressed a message with {other}, which Pulse can't read.")),
     };
     read.map_err(|e| format!("Couldn't decompress a message: {e}"))?;
+    if out.len() > limit {
+        return Err(format!("A reply message is larger than the {} MB limit once decompressed — raise it in Settings → Responses.", limit / (1024 * 1024)));
+    }
     Ok(Some(out))
 }
 
@@ -317,7 +322,7 @@ async fn drive(
     response: Pin<Box<dyn std::future::Future<Output = Result<http::Response<Incoming>, hyper::Error>> + Send>>,
     tls: bool,
     started: Instant,
-    emit: &mut (dyn FnMut(GrpcEvent) + Send),
+    emit: &mut (dyn FnMut(GrpcEvent) -> bool + Send),
 ) {
     use http_body_util::BodyExt;
     let resp = match response.await {
@@ -345,7 +350,9 @@ async fn drive(
         emit(end(2, format!("The server answered with content-type \"{ctype}\", not gRPC. Is this a gRPC endpoint?"), pairs(&parts.headers), started));
         return;
     }
-    emit(GrpcEvent::Headers { metadata: pairs(&parts.headers) });
+    if !emit(GrpcEvent::Headers { metadata: pairs(&parts.headers) }) {
+        return;
+    }
     let encoding = parts.headers.get("grpc-encoding").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
     let limit = crate::net::settings::max_response_bytes();
     let mut buf = BytesMut::new();
@@ -355,7 +362,8 @@ async fn drive(
             None => break,
             Some(Err(e)) => {
                 let text = chain(&e);
-                let code = if text.contains("CANCEL") { 1 } else { 14 };
+                // h2 words a CANCEL reset as "stream no longer needed".
+                let code = if text.contains("CANCEL") || text.contains("no longer needed") { 1 } else { 14 };
                 emit(end(code, format!("The stream broke: {text}"), vec![], started));
                 return;
             }
@@ -370,8 +378,13 @@ async fn drive(
                             }
                         }
                         loop {
-                            match take_message(&mut buf, &encoding) {
-                                Ok(Some(m)) => emit(GrpcEvent::Message { size: m.len(), data: B64.encode(&m), ms: started.elapsed().as_secs_f64() * 1000.0 }),
+                            match take_message(&mut buf, &encoding, limit.unwrap_or(1024 * 1024 * 1024)) {
+                                Ok(Some(m)) => {
+                                    // Nobody is listening any more (the window reloaded): stop reading.
+                                    if !emit(GrpcEvent::Message { size: m.len(), data: B64.encode(&m), ms: started.elapsed().as_secs_f64() * 1000.0 }) {
+                                        return;
+                                    }
+                                }
                                 Ok(None) => break,
                                 Err(e) => {
                                     emit(end(13, e, vec![], started));
@@ -396,7 +409,7 @@ async fn drive(
     match trailers.as_ref().and_then(|t| status_of(t, started)) {
         Some(st) => emit(st),
         None => emit(end(2, "The server closed the stream without a grpc-status.", trailers.as_ref().map(pairs).unwrap_or_default(), started)),
-    }
+    };
 }
 
 fn resolve(request: HttpRequest, variables: Option<HashMap<String, String>>) -> HttpRequest {
@@ -435,7 +448,10 @@ pub async fn call(request: &HttpRequest, path: &str, messages: Vec<String>) -> R
         let _ = opened.tx.send(frame(&decode_b64(m)?));
     }
     drop(opened.tx);
-    let mut sink = |e: GrpcEvent| events.push(e);
+    let mut sink = |e: GrpcEvent| {
+        events.push(e);
+        true
+    };
     let run = drive(opened.response, opened.tls, started, &mut sink);
     match deadline {
         Some(d) => {
@@ -479,9 +495,7 @@ pub async fn grpc_start(
     let (ev, key, tls, response) = (on_event.clone(), id.clone(), opened.tls, opened.response);
     let handle = tokio::spawn(async move {
         let ev2 = ev.clone();
-        let mut sink = move |e: GrpcEvent| {
-            let _ = ev2.send(e);
-        };
+        let mut sink = move |e: GrpcEvent| ev2.send(e).is_ok();
         let run = drive(response, tls, started, &mut sink);
         match deadline {
             Some(d) => {
@@ -562,6 +576,9 @@ mod tests {
         assert_eq!(t("grpcs://h:8443/x/y").unwrap(), ("https://h:8443/".into(), true));
         assert_eq!(t("grpc://h").unwrap(), ("http://h/".into(), false));
         assert_eq!(t("[::1]:9000").unwrap(), ("http://[::1]:9000/".into(), false));
+        assert_eq!(t("localhost:80").unwrap(), ("http://localhost/".into(), false), "explicit :80 stays plaintext on 80");
+        assert_eq!(t("grpcs://h:80").unwrap(), ("https://h:80/".into(), true));
+        assert_eq!(t("grpc://h:443").unwrap(), ("http://h:443/".into(), false));
         assert!(t("ws://h:1").is_err() && t(" ").is_err());
     }
 
@@ -570,10 +587,10 @@ mod tests {
         let mut buf = BytesMut::new();
         buf.extend_from_slice(&frame(b"hello"));
         buf.extend_from_slice(&frame(b"")[..3]);
-        assert_eq!(take_message(&mut buf, "").unwrap().as_deref(), Some(&b"hello"[..]));
-        assert_eq!(take_message(&mut buf, "").unwrap(), None, "partial frame waits");
+        assert_eq!(take_message(&mut buf, "", 1 << 20).unwrap().as_deref(), Some(&b"hello"[..]));
+        assert_eq!(take_message(&mut buf, "", 1 << 20).unwrap(), None, "partial frame waits");
         buf.extend_from_slice(&frame(b"")[3..]);
-        assert_eq!(take_message(&mut buf, "").unwrap().as_deref(), Some(&b""[..]));
+        assert_eq!(take_message(&mut buf, "", 1 << 20).unwrap().as_deref(), Some(&b""[..]));
         use std::io::Write;
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(b"zipped").unwrap();
@@ -583,8 +600,13 @@ mod tests {
         b.extend_from_slice(&(z.len() as u32).to_be_bytes());
         b.extend_from_slice(&z);
         let mut b2 = b.clone();
-        assert_eq!(take_message(&mut b, "gzip").unwrap().as_deref(), Some(&b"zipped"[..]));
-        assert!(take_message(&mut b2, "snappy").unwrap_err().contains("snappy"));
+        assert_eq!(take_message(&mut b, "gzip", 1 << 20).unwrap().as_deref(), Some(&b"zipped"[..]));
+        assert!(take_message(&mut b2, "snappy", 1 << 20).unwrap_err().contains("snappy"));
+        let mut b3 = BytesMut::new();
+        b3.extend_from_slice(&[1]);
+        b3.extend_from_slice(&(z.len() as u32).to_be_bytes());
+        b3.extend_from_slice(&z);
+        assert!(take_message(&mut b3, "gzip", 3).unwrap_err().contains("limit"), "decompressed size is capped");
         assert_eq!(pct_decode("a%20b%zz%%e2%9c%93é"), "a b%zz%✓é");
     }
 
@@ -624,7 +646,7 @@ mod tests {
                             while let Some(Ok(d)) = body.data().await {
                                 let _ = body.flow_control().release_capacity(d.len());
                                 got.extend_from_slice(&d);
-                                while let Some(m) = take_message(&mut got, "").unwrap() {
+                                while let Some(m) = take_message(&mut got, "", 1 << 20).unwrap() {
                                     msgs.push(m);
                                 }
                             }

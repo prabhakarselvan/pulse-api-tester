@@ -1,14 +1,17 @@
 import { useMemo, useRef, useState } from "react";
 import { ChevronDown, FileCode2, Lock, LockOpen, Plus, RefreshCw, Search, Send, Square, Trash2, Wand2, X } from "lucide-react";
 import { useStore } from "../store";
-import { CALL_LABEL, callKind, describeMessage, findMethod, parseMessageJson, sampleMessage, toBase64, type Method, type Schema } from "../lib/protobuf";
-import { ensureSchema, schemaSource, useGrpcSchema } from "../lib/grpcSchemaStore";
+import { CALL_LABEL, callKind, describeMessage, findMethod, formatMessageJson, parseMessageJson, sampleMessage, toBase64, type Method, type Schema } from "../lib/protobuf";
+import { ensureSchema, fillVars, schemaSource, useGrpcSchema } from "../lib/grpcSchemaStore";
 import { timeAgo } from "../lib/format";
 import type { HttpRequest, ProtoFile } from "../lib/types";
 import { CodeEditor } from "./CodeEditor";
 import { useVarIndex } from "./useVarIndex";
 import { grpcMessageCompletion } from "../lib/grpcComplete";
 import { AnchoredPanel, Button, Spinner, cx } from "./ui";
+
+/** The request's address with {{variables}} filled in (a string, so it's a stable selection). */
+const useResolvedUrl = () => useStore((s) => fillVars(s.request.url, s.activeVars()));
 
 const KIND_SHORT = { unary: "unary", server: "server stream", client: "client stream", bidi: "bidi stream" } as const;
 
@@ -72,7 +75,8 @@ export function GrpcMethodPicker() {
   const request = useStore((s) => s.request);
   const patch = useStore((s) => s.patch);
   const busy = useStore((s) => s.grpc.callId !== null && s.grpc.ownerTabId === s.activeTabId);
-  const entry = useGrpcSchema(request);
+  const resolvedUrl = useResolvedUrl();
+  const entry = useGrpcSchema(request, resolvedUrl);
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const btn = useRef<HTMLButtonElement>(null);
@@ -207,7 +211,8 @@ export function GrpcMessageTab() {
   const grpc = useStore((s) => (s.grpc.ownerTabId === s.activeTabId ? s.grpc : null));
   const send = useStore((s) => s.grpcSend);
   const endStream = useStore((s) => s.grpcEndStream);
-  const entry = useGrpcSchema(request);
+  const resolvedUrl = useResolvedUrl();
+  const entry = useGrpcSchema(request, resolvedUrl);
   const path = request.grpc?.method ?? "";
   const m = entry.schema && path ? findMethod(entry.schema, path) : undefined;
   const kind = m ? callKind(m) : null;
@@ -262,7 +267,7 @@ export function GrpcMessageTab() {
           <button
             onClick={() => {
               try {
-                setMessage(JSON.stringify(parseMessageJson(message), null, 2));
+                setMessage(formatMessageJson(message));
               } catch {
                 /* the error is shown below */
               }
@@ -316,7 +321,8 @@ async function readFiles(list: FileList): Promise<ProtoFile[]> {
 export function GrpcDefinitionTab() {
   const request = useStore((s) => s.request);
   const patch = useStore((s) => s.patch);
-  const entry = useGrpcSchema(request);
+  const resolvedUrl = useResolvedUrl();
+  const entry = useGrpcSchema(request, resolvedUrl);
   const source = schemaSource(request);
   const files = request.grpc?.protoFiles ?? [];
   const fileInput = useRef<HTMLInputElement>(null);

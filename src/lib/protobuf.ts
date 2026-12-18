@@ -260,12 +260,12 @@ export function parseProto(src: string, name: string): RawFile {
     if (!isSym("[")) return;
     p++;
     while (!isSym("]")) {
+      // Names come in many shapes: packed, (my.opt).sub, features.(pb.cpp).x.
       let opt = "";
-      if (isSym("(")) {
-        while (!isSym(")")) opt += next().v;
-        p++;
-        while (peek()?.t === "id" && peek()!.v.startsWith(".")) opt += next().v;
-      } else opt = ident();
+      while (!isSym("=")) {
+        if (isSym("]") || isSym(";")) fail(`expected "=" in the field options.`);
+        opt += next().v;
+      }
       expect("=");
       if (isSym("{")) skipGroup();
       else {
@@ -862,7 +862,12 @@ class EncodeError extends Error {}
 const bad = (path: string, msg: string): never => {
   throw new EncodeError(`${path || "message"}: ${msg}`);
 };
-const show = (v: unknown) => (typeof v === "string" ? JSON.stringify(v) : v === null ? "null" : Array.isArray(v) ? "an array" : typeof v === "object" ? "an object" : String(v));
+/** Marks an integer too long for a JS number, kept exact as text by
+ *  parseMessageJson (it was a number in the JSON, not a string). */
+const BIG = "\u0000int:";
+const isBig = (v: unknown): v is string => typeof v === "string" && v.startsWith(BIG);
+const show = (v: unknown) =>
+  isBig(v) ? v.slice(BIG.length) : typeof v === "string" ? JSON.stringify(v) : v === null ? "null" : Array.isArray(v) ? "an array" : typeof v === "object" ? "an object" : String(v);
 
 function toInt(v: unknown, t: Scalar, path: string): bigint {
   let b: bigint | undefined;
@@ -906,6 +911,11 @@ const isDefault = (f: Field, v: unknown): boolean => {
 };
 
 function writeScalar(w: Writer, t: FieldType, v: unknown, path: string, schema: Schema, typeName?: string) {
+  if (isBig(v)) {
+    // A long number: fine for number fields, wrong for text, bytes and bools.
+    if (t === "string" || t === "bytes" || t === "bool") return bad(path, `expected ${t === "bool" ? "true or false" : "text in quotes"}, got ${show(v)}.`);
+    v = v.slice(BIG.length);
+  }
   switch (t) {
     case "double":
       return w.double(toFloat(v, t, path));
@@ -973,6 +983,8 @@ function writeMessageBody(w: Writer, schema: Schema, typeName: string, json: unk
       return;
     }
     if (v === null && !(f.type === "message" && f.typeName === "google.protobuf.Value")) continue;
+    // The example's {"@type": ""} placeholder means the Any isn't set.
+    if (f.typeName === "google.protobuf.Any" && !f.repeated && isEmptyAny(v)) continue;
     if (f.oneof) {
       const other = seenOneof.get(f.oneof);
       if (other) bad(fpath, `only one of ${other} and ${f.name} can be set (they're in oneof ${f.oneof}).`);
@@ -1051,9 +1063,11 @@ const camelToSnake = (s: string) => s.replace(/[A-Z]/g, (c) => "_" + c.toLowerCa
 const snakeToCamel = (s: string) => s.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
 
 const wrap = (v: unknown) => ({ value: v });
+const isEmptyAny = (v: unknown) =>
+  !!v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 1 && (v as Record<string, unknown>)["@type"] === "";
 const WKT_IN: Record<string, (v: unknown, path: string, schema: Schema) => unknown> = {
-  "google.protobuf.Timestamp": (v, path) => (typeof v === "string" ? parseTimestamp(v, path) : v),
-  "google.protobuf.Duration": (v, path) => (typeof v === "string" ? parseDuration(v, path) : v),
+  "google.protobuf.Timestamp": (v, path) => (typeof v === "string" ? parseTimestamp(isBig(v) ? v.slice(BIG.length) : v, path) : v),
+  "google.protobuf.Duration": (v, path) => (typeof v === "string" ? parseDuration(isBig(v) ? v.slice(BIG.length) : v, path) : v),
   "google.protobuf.FieldMask": (v) => (typeof v === "string" ? { paths: v.split(",").map((x) => x.trim()).filter(Boolean).map(camelToSnake) } : v),
   "google.protobuf.Struct": (v, path) => {
     if (typeof v !== "object" || v === null || Array.isArray(v)) bad(path, `expected a JSON object, got ${show(v)}.`);
@@ -1066,6 +1080,7 @@ const WKT_IN: Record<string, (v: unknown, path: string, schema: Schema) => unkno
   "google.protobuf.Value": (v) => {
     if (v === null || v === undefined) return { null_value: 0 };
     if (typeof v === "number") return { number_value: v };
+    if (isBig(v)) return { number_value: Number(v.slice(BIG.length)) };
     if (typeof v === "string") return { string_value: v };
     if (typeof v === "boolean") return { bool_value: v };
     if (Array.isArray(v)) return { list_value: v };
@@ -1074,8 +1089,6 @@ const WKT_IN: Record<string, (v: unknown, path: string, schema: Schema) => unkno
   "google.protobuf.Any": (v, path, schema) => {
     if (typeof v !== "object" || v === null || Array.isArray(v)) return bad(path, `expected an object with "@type", got ${show(v)}.`);
     const { "@type": url, ...rest } = v as Record<string, unknown>;
-    // The example's empty placeholder means "no Any".
-    if (url === "" && !Object.keys(rest).length) return {};
     if (typeof url !== "string" || !url) return bad(path, `an Any needs "@type", like "type.googleapis.com/package.Message".`);
     const inner = url.slice(url.lastIndexOf("/") + 1);
     if (!schema.messages.has(inner)) bad(path, `the "@type" ${inner} isn't in the loaded schema.`);
@@ -1103,7 +1116,7 @@ export function parseMessageJson(text: string): unknown {
     } else if (/[-0-9]/.test(c)) {
       const m = /^-?\d+(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i));
       const tok = m ? m[0] : c;
-      out += !m?.[1] && !m?.[2] && tok.replace("-", "").length > 15 ? `"${tok}"` : tok;
+      out += !m?.[1] && !m?.[2] && tok.replace("-", "").length > 15 ? JSON.stringify(BIG + tok) : tok;
       i += tok.length;
     } else {
       out += c;
@@ -1116,6 +1129,26 @@ export function parseMessageJson(text: string): unknown {
     const msg = e instanceof Error ? e.message : String(e);
     throw new Error(`The message isn't valid JSON: ${msg}`);
   }
+}
+
+/** Pretty-print message JSON, keeping long integers exactly as written. */
+export function formatMessageJson(text: string): string {
+  return JSON.stringify(parseMessageJson(text), null, 2).replace(/"\\u0000int:(-?\d+)"/g, "$1");
+}
+
+/** Message JSON on one line (for a command line), numbers untouched. */
+export function minifyJson(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (!/\s/.test(c)) out += c;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,6 +1245,8 @@ function readMessage(r: Reader, schema: Schema, typeName: string, opts: DecodeOp
   const type = schema.messages.get(typeName);
   if (!type) throw new Error(`Unknown message type ${typeName}.`);
   const out: Record<string, unknown> = {};
+  // Occurrences of a singular message field merge: decode their bytes together at the end.
+  const parts = new Map<Field, Uint8Array[]>();
   while (r.pos < r.end) {
     const tag = r.uint();
     const num = Math.floor(tag / 8);
@@ -1248,19 +1283,40 @@ function readMessage(r: Reader, schema: Schema, typeName: string, opts: DecodeOp
       } else arr.push(readValue(r, f, wt, schema, opts));
       continue;
     }
-    const v = readValue(r, f, wt, schema, opts);
     if (f.oneof) for (const o of type.fields) if (o.oneof === f.oneof && o !== f) delete out[o.name];
-    // A message field seen twice merges; last wins for everything else.
-    out[f.name] = v;
+    if (f.type === "message" && wt === 2) {
+      const list = parts.get(f) ?? [];
+      list.push(r.bytes());
+      parts.set(f, list);
+      out[f.name] = undefined; // decoded below (unless a later oneof member replaces it)
+      continue;
+    }
+    out[f.name] = readValue(r, f, wt, schema, opts);
+  }
+  for (const [f, chunks] of parts) {
+    if (!(f.name in out)) continue;
+    const bytes = chunks.length === 1 ? chunks[0] : concatBytes(chunks);
+    out[f.name] = readMessage(new Reader(bytes), schema, f.typeName!, opts, -1);
   }
   const raw: Record<string, unknown> = {};
   for (const f of type.fields) {
     if (f.name in out) raw[f.name] = out[f.name];
+    else if (opts.emitDefaults === false) continue; // only what was on the wire
     else if (f.map) raw[f.name] = {};
     else if (f.repeated) raw[f.name] = [];
-    else if (!f.presence && opts.emitDefaults !== false) raw[f.name] = defaultValue(f, schema);
+    else if (!f.presence) raw[f.name] = defaultValue(f, schema);
   }
   return WKT_OUT[typeName] ? WKT_OUT[typeName](raw, schema, opts) : raw;
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
 }
 
 function readValue(r: Reader, f: Field, wt: number, schema: Schema, opts: DecodeOptions): unknown {
@@ -1314,8 +1370,10 @@ const WKT_OUT: Record<string, (raw: Record<string, unknown>, schema: Schema, opt
     return WKT_OUT[inner] ? { "@type": url, value: v } : { "@type": url, ...(v as object) };
   },
 };
+const WRAPPER_DEFAULT: Record<string, unknown> = { Int64: "0", UInt64: "0", Bool: false, String: "", Bytes: "" };
 for (const t of ["Double", "Float", "Int64", "UInt64", "Int32", "UInt32", "Bool", "String", "Bytes"]) {
-  WKT_OUT[`google.protobuf.${t}Value`] = (raw) => raw.value;
+  // A set wrapper holding its default has no "value" on the wire; it's still set.
+  WKT_OUT[`google.protobuf.${t}Value`] = (raw) => raw.value ?? WRAPPER_DEFAULT[t] ?? 0;
 }
 
 // ---------------------------------------------------------------------------

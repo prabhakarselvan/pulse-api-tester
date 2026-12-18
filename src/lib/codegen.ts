@@ -2,6 +2,7 @@
 
 import type { HttpRequest, KeyValue } from "./types";
 import { defaultRequest } from "./samples";
+import { formatMessageJson, minifyJson } from "./protobuf";
 import { applyPathVariables, composeQuery, normalizeUrlParams, splitUrl } from "./urlParams";
 
 // --- shared helpers --------------------------------------------------------
@@ -492,12 +493,8 @@ export function toGrpcurl(req: HttpRequest): string {
     parts.push(main.content.startsWith("base64:") ? `-protoset ${sq(main.name)}` : `-import-path . -proto ${sq(main.name)}`);
   }
   if (req.timeoutMs > 0) parts.push(`-max-time ${Math.ceil(req.timeoutMs / 1000)}`);
-  let msg = (g.message ?? "").trim();
-  try {
-    msg = JSON.stringify(JSON.parse(msg));
-  } catch {
-    /* keep it as written */
-  }
+  // One line, without re-parsing (which would round 64-bit numbers).
+  const msg = minifyJson((g.message ?? "").trim());
   if (msg) parts.push("-d", sq(msg));
   parts.push(addr, g.method?.trim() || "package.Service/Method");
   return parts.join(" ");
@@ -616,7 +613,7 @@ export function parseGrpcurl(input: string): HttpRequest | null {
   req.mode = "grpc";
   let pretty = message;
   try {
-    if (message.trim()) pretty = JSON.stringify(JSON.parse(message), null, 2);
+    if (message.trim()) pretty = formatMessageJson(message);
   } catch {
     /* keep it as written */
   }
