@@ -48,6 +48,7 @@ import {
   cx,
   type MenuItem,
   type SegOption,
+  useEscapeKey,
 } from "./ui";
 
 // --- Drag and drop in the tree ------------------------------------------------
@@ -178,6 +179,7 @@ function SettingsModal({
     }
   };
 
+  useEscapeKey(onClose);
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
@@ -1059,6 +1061,7 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
 
   const isPostman = source === "postman";
 
+  useEscapeKey(onClose);
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"

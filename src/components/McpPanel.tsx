@@ -5,12 +5,13 @@ import { getUiPref, setUiPref } from "../lib/api";
 import { argsTemplate, contentViews, paramsOf, parseTrusted, TRUST_KEY, type ContentView, type McpPrompt, type McpResource, type McpTool } from "../lib/mcp";
 import { formatMs } from "../lib/format";
 import { CodeEditor } from "./CodeEditor";
-import { BodyPortal, Button, EmptyState, Panel, cx } from "./ui";
+import { BodyPortal, Button, EmptyState, Panel, cx, useEscapeKey } from "./ui";
 
 /** Connect, first asking before Pulse runs a local command it hasn't run before. */
 export function useMcpConnect() {
   const connect = useStore((s) => s.mcpConnect);
   const [confirm, setConfirm] = useState<string | null>(null);
+  useEscapeKey(() => setConfirm(null), confirm !== null);
   const run = async () => {
     const st = useStore.getState();
     if (st.request.mcp?.transport === "stdio") {

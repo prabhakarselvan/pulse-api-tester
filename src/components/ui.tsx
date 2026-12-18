@@ -8,6 +8,18 @@ import { VarAutocomplete } from "./VarAutocomplete";
 
 export const cx = clsx;
 
+/** Close on Escape, unless something inside already handled it. */
+export function useEscapeKey(onClose: () => void, enabled = true) {
+  useEffect(() => {
+    if (!enabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, enabled]);
+}
+
 // --- Panel -----------------------------------------------------------------
 export function Panel({
   className,
