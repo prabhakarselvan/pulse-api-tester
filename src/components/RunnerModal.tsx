@@ -2,7 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   CheckCircle2,
+  Copy,
+  Terminal,
   ChevronDown,
   ChevronRight,
   CircleSlash,
@@ -17,7 +20,11 @@ import {
 } from "lucide-react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { useStore, type RunnerItem, type RunnerResult, type RunnerState } from "../store";
+import type { Collection, CollectionItem } from "../lib/types";
 import { readTextFile, writeFile } from "../lib/api";
+import { collectionToPostman, environmentToPostman, fileStem, globalsToPostman } from "../lib/postmanExport";
+import { redactCollection, redactEnvironment, redactVariables, scanCollection, scanEnvironment, scanVariables } from "../lib/secrets";
+import { useSecretGuard } from "./SecretGuard";
 import { parseDataFile } from "../lib/csv";
 import { formatMs, methodColor, statusColor } from "../lib/format";
 import { BodyPortal, Button, IconButton, Panel, Segmented, cx } from "./ui";
@@ -70,6 +77,8 @@ function RunSetup({ runner }: { runner: RunnerState }) {
   const startRun = useStore((s) => s.startRun);
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [cli, setCli] = useState(false);
+  const envName = useStore((s) => s.envs.find((e) => e.id === s.activeEnvId)?.name ?? "");
   const { items, options } = runner;
   const selected = items.filter((i) => i.selected).length;
 
@@ -253,16 +262,134 @@ function RunSetup({ runner }: { runner: RunnerState }) {
           </label>
         </section>
       </div>
+      {cli && <NewmanPanel runner={runner} onClose={() => setCli(false)} />}
       <div className="flex items-center justify-between gap-3 border-t border-slate-200 px-4 py-3 dark:border-white/[0.08]">
         <span className="text-[11px] text-slate-400">
           {selected} request{selected === 1 ? "" : "s"} × {options.iterations} iteration{options.iterations === 1 ? "" : "s"}
           {options.delayMs > 0 && ` · ${options.delayMs} ms apart`}
+          {" · "}
+          {envName ? (
+            <>
+              environment <b className="font-medium text-slate-500 dark:text-slate-300">{envName}</b>
+            </>
+          ) : (
+            "no environment"
+          )}
+          {" · "}
+          <button onClick={() => setCli((v) => !v)} aria-expanded={cli} className="inline-flex items-center gap-1 text-indigo-500 hover:underline">
+            <Terminal size={11} /> Run in CI…
+          </button>
         </span>
         <Button variant="primary" onClick={() => void startRun()} disabled={selected === 0}>
           <Play size={13} /> Run {runner.scopeLabel.length > 28 ? "" : runner.scopeLabel}
         </Button>
       </div>
     </>
+  );
+}
+
+const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** Run the collection with newman (Postman's command-line runner): export the
+ *  collection, environment and globals as Postman files, then copy the command. */
+function NewmanPanel({ runner, onClose }: { runner: RunnerState; onClose: () => void }) {
+  const col = useStore((s) => s.collections.find((c) => c.id === runner.collectionId));
+  const env = useStore((s) => s.envs.find((e) => e.id === s.activeEnvId));
+  const globals = useStore((s) => s.globals);
+  const { guard, element } = useSecretGuard();
+  const [note, setNote] = useState<{ text: string; ok: boolean } | null>(null);
+  const [copied, setCopied] = useState(false);
+  if (!col) return null;
+  // newman sends HTTP only: leave gRPC, WebSocket… requests out of its copy.
+  const keepHttp = (items: CollectionItem[]): CollectionItem[] =>
+    items
+      .filter((it) => it.kind !== "request" || !it.request?.mode || it.request.mode === "http")
+      .map((it) => (it.children?.length ? { ...it, children: keepHttp(it.children) } : it));
+  const runnable: Collection = { ...col, items: keepHttp(col.items) };
+  const o = runner.options;
+  const colFile = `${fileStem(col.name)}.postman_collection.json`;
+  const envFile = env ? `${fileStem(env.name || "Environment")}.postman_environment.json` : "";
+  const hasGlobals = globals.some((g) => g.key);
+  const folder = runner.folderId ? runner.scopeLabel.split(" · ").slice(1).join(" · ") : "";
+  const parts = ["npx newman run", shq(colFile)];
+  if (envFile) parts.push("-e", shq(envFile));
+  if (hasGlobals) parts.push("-g", shq("globals.postman_globals.json"));
+  if (folder) parts.push("--folder", shq(folder));
+  if (o.data && o.dataFileName) parts.push("-d", shq(o.dataFileName));
+  else if (o.iterations > 1) parts.push("-n", String(o.iterations));
+  if (o.delayMs > 0) parts.push("--delay-request", String(o.delayMs));
+  if (o.stopOnFailure) parts.push("--bail");
+  const json = JSON.stringify(runnable);
+  const vaultRefs = [...new Set([...json.matchAll(/\{\{\s*vault:([\w.-]+)\s*\}\}/g)].map((m) => m[1]))];
+  for (const v of vaultRefs) parts.push("--env-var", shq(`vault:${v}=…`));
+  const command = parts.join(" ");
+  const skipped = runner.items.filter((i) => !i.selected).length;
+
+  const exportFiles = async () => {
+    setNote(null);
+    const picked = await openDialog({ directory: true, multiple: false, title: "Choose a folder for the newman files" });
+    const dir = Array.isArray(picked) ? picked[0] : picked;
+    if (!dir) return;
+    const findings = [...scanCollection(runnable), ...(env ? scanEnvironment(env) : []), ...(hasGlobals ? scanVariables(globals, "Globals") : [])];
+    guard({
+      what: `“${col.name}”${env ? ` and “${env.name}”` : ""}`,
+      findings,
+      exportWith: async (redact) => {
+        try {
+          const sep = dir.includes("\\") ? "\\" : "/";
+          await writeFile(`${dir}${sep}${colFile}`, collectionToPostman(redact ? redactCollection(runnable) : runnable));
+          if (env) await writeFile(`${dir}${sep}${envFile}`, environmentToPostman(redact ? redactEnvironment(env) : env));
+          if (hasGlobals) await writeFile(`${dir}${sep}globals.postman_globals.json`, globalsToPostman(redact ? redactVariables(globals) : globals));
+          const n = 1 + (env ? 1 : 0) + (hasGlobals ? 1 : 0);
+          setNote({ text: `Saved ${n} file${n === 1 ? "" : "s"} to ${dir.split(/[\\/]/).pop()}.${redact && findings.length ? " Secrets were left out — pass them with --env-var." : ""}`, ok: true });
+        } catch (e) {
+          setNote({ text: `Export failed: ${e instanceof Error ? e.message : String(e)}`, ok: false });
+        }
+      },
+    });
+  };
+
+  return (
+    <div className="space-y-2 border-t border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600 dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-slate-300">
+      <div className="flex items-center gap-2">
+        <Terminal size={13} className="text-indigo-400" />
+        <span className="font-medium">Run from a terminal or CI with newman</span>
+        <button onClick={onClose} aria-label="Close" className="ml-auto rounded p-0.5 text-slate-400 hover:text-slate-600">
+          <X size={13} />
+        </button>
+      </div>
+      <p className="text-[11px] text-slate-500">
+        newman is Postman's command-line runner (Node.js). Export the files into your project, then run this command from that folder:
+      </p>
+      <div className="flex items-start gap-2">
+        <code className="min-w-0 flex-1 break-all rounded-md bg-white px-2 py-1.5 font-mono text-[11px] text-slate-700 dark:bg-black/30 dark:text-slate-200">{command}</code>
+        <button
+          onClick={async () => {
+            await navigator.clipboard.writeText(command).catch(() => {});
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          }}
+          aria-label="Copy the command"
+          title="Copy"
+          className="rounded-md p-1.5 text-slate-500 hover:bg-white dark:hover:bg-white/[0.06]"
+        >
+          {copied ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="subtle" onClick={() => void exportFiles()} className="px-3 py-1 text-xs">
+          Export files…
+        </Button>
+        {note && <span className={note.ok ? "text-emerald-600 dark:text-emerald-400" : "text-rose-500"}>{note.text}</span>}
+      </div>
+      <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-slate-500">
+        {o.data && <li>Put {o.dataFileName} next to the exported files (newman reads it with -d).</li>}
+        {vaultRefs.length > 0 && <li>Vault secrets stay on this Mac: replace each “…” with the value, or set it from your CI's secret store.</li>}
+        {skipped > 0 && <li>newman runs every request{folder ? " in the folder" : ""}; the {skipped} you unticked here will run too.</li>}
+        {!!runner.excluded?.length && <li>Requests that aren't HTTP (gRPC, WebSocket…) are left out of these files.</li>}
+      </ul>
+      {element}
+    </div>
   );
 }
 

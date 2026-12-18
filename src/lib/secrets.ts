@@ -50,7 +50,12 @@ export function looksSecretName(name: string): boolean {
 /** A literal value worth flagging (not a template, not a placeholder, not tiny). */
 const literalSecret = (v: string) => {
   const t = v.trim();
-  return t.length >= 6 && !isTemplateOnly(t) && !PLACEHOLDER.test(t);
+  // "Bearer {{token}}" refers to a secret held elsewhere; it isn't one.
+  const rest = t
+    .replace(/\{\{[^{}]+\}\}/g, "")
+    .replace(/^(bearer|basic|token|digest|apikey|api-key|bot|jwt|key)\b/i, "")
+    .trim();
+  return t.length >= 6 && rest.length > 0 && !isTemplateOnly(t) && !PLACEHOLDER.test(t) && !PLACEHOLDER.test(rest);
 };
 
 export function mask(v: string): string {
