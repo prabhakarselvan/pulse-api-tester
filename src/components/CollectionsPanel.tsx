@@ -404,7 +404,7 @@ export function CollectionsPanel() {
           <IconButton onClick={newCollection} title="New collection">
             <FolderPlus size={15} />
           </IconButton>
-          <IconButton onClick={() => setImportOpen(true)} title="Import from Postman">
+          <IconButton onClick={() => setImportOpen(true)} title="Import (Postman, Insomnia, HAR, OpenAPI, WSDL)" aria-label="Import">
             <Upload size={15} />
           </IconButton>
           <IconButton
@@ -435,10 +435,10 @@ export function CollectionsPanel() {
           <EmptyState
             icon={<Folder size={28} strokeWidth={1.3} />}
             title="No collections"
-            subtitle="Create one, or import your Postman collections."
+            subtitle="Create one, or import from Postman, Insomnia, a HAR file, an OpenAPI spec or a WSDL."
           >
             <Button variant="primary" onClick={() => setImportOpen(true)}>
-              <Upload size={14} /> Import from Postman
+              <Upload size={14} /> Import…
             </Button>
           </EmptyState>
         </div>
@@ -992,7 +992,8 @@ function ItemRow({
 export function ImportModal({ onClose }: { onClose: () => void }) {
   const importPostman = useStore((s) => s.importPostman);
   const importOpenApi = useStore((s) => s.importOpenApi);
-  const [source, setSource] = useState<"postman" | "openapi">("postman");
+  const importWsdl = useStore((s) => s.importWsdl);
+  const [source, setSource] = useState<"postman" | "openapi" | "wsdl">("postman");
   const [text, setText] = useState("");
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1015,7 +1016,7 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setErr(null);
     try {
-      setSummary(await importOpenApi(texts, hint));
+      setSummary(await (source === "wsdl" ? importWsdl : importOpenApi)(texts, hint));
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -1028,7 +1029,9 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
       const filters =
         source === "postman"
           ? [{ name: "Postman, Insomnia or HAR", extensions: ["json", "har"] }]
-          : [{ name: "OpenAPI / Swagger", extensions: ["json", "yaml", "yml"] }];
+          : source === "wsdl"
+            ? [{ name: "WSDL", extensions: ["wsdl", "xml"] }]
+            : [{ name: "OpenAPI / Swagger", extensions: ["json", "yaml", "yml"] }];
       const sel = await open({ multiple: true, filters });
       if (!sel) return;
       const paths = Array.isArray(sel) ? sel : [sel];
@@ -1046,7 +1049,7 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
     setErr(null);
     try {
       const spec = await fetchText(url.trim());
-      setSummary(await importOpenApi([spec], url.trim()));
+      setSummary(await (source === "wsdl" ? importWsdl : importOpenApi)([spec], url.trim()));
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -1098,6 +1101,7 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
                 options={[
                   { value: "postman", label: "Postman / Insomnia / HAR" },
                   { value: "openapi", label: "OpenAPI / Swagger" },
+                  { value: "wsdl", label: "WSDL" },
                 ]}
                 value={source}
                 onChange={(s) => {
@@ -1117,7 +1121,7 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && url.trim()) fetchSpec();
                     }}
-                    placeholder="https://api.example.com/openapi.json"
+                    placeholder={source === "wsdl" ? "https://example.com/service?wsdl" : "https://api.example.com/openapi.json"}
                     spellCheck={false}
                     className="no-drag min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-100"
                   />
@@ -1130,7 +1134,9 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {isPostman
                   ? "Pick exported files — Postman collections, environments, globals or a full backup (v2.0/v2.1), Insomnia v4 exports, or a HAR from your browser's network tab. You can pick several."
-                  : "Load an OpenAPI 3.x or Swagger 2.0 spec (JSON or YAML) — by URL above, a file, or pasted below."}
+                  : source === "wsdl"
+                    ? "Load a WSDL 1.1 document — by URL above, a file, or pasted below. Every SOAP operation becomes a request with its envelope and SOAPAction."
+                    : "Load an OpenAPI 3.x or Swagger 2.0 spec (JSON or YAML) — by URL above, a file, or pasted below."}
               </p>
               <Button variant="subtle" onClick={chooseFiles} disabled={busy} className="w-full">
                 {busy ? <Spinner className="h-4 w-4" /> : <Upload size={15} />} Choose file(s)…
@@ -1138,7 +1144,7 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
 
               <div className="flex items-center gap-2 text-[11px] text-slate-400">
                 <div className="h-px flex-1 bg-slate-200 dark:bg-white/[0.08]" />
-                or paste {isPostman ? "JSON" : "JSON / YAML"}
+                or paste {isPostman ? "JSON" : source === "wsdl" ? "XML" : "JSON / YAML"}
                 <div className="h-px flex-1 bg-slate-200 dark:bg-white/[0.08]" />
               </div>
 
@@ -1151,7 +1157,9 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
                 placeholder={
                   isPostman
                     ? '{ "info": { "name": "My API" }, "item": [ … ] }'
-                    : 'openapi: "3.0.0"\ninfo:\n  title: My API\npaths: …'
+                    : source === "wsdl"
+                      ? '<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" …>'
+                      : 'openapi: "3.0.0"\ninfo:\n  title: My API\npaths: …'
                 }
                 className="no-drag h-32 w-full resize-none rounded-lg border border-slate-200 bg-white p-2 font-mono text-xs text-slate-800 outline-none focus:border-indigo-400 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-100"
                 spellCheck={false}

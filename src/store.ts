@@ -16,6 +16,7 @@ import type {
 import type { StreamEvent } from "./lib/api";
 import type { McpPrompt, McpResource, McpTool } from "./lib/mcp";
 import { defaultRequest } from "./lib/samples";
+import { parseWsdlCollection } from "./lib/wsdlImport";
 import { parsePostman } from "./lib/postman";
 import { looksLikeHar, looksLikeInsomnia, parseHar, parseInsomnia } from "./lib/importers";
 import { parseOpenApi } from "./lib/openapi";
@@ -539,6 +540,8 @@ interface State {
   setCollectionItemAuth: (collectionId: string, itemId: string, auth: Auth) => Promise<void>;
   importPostman: (jsonTexts: string[]) => Promise<ImportSummary>;
   importOpenApi: (texts: string[], urlHint?: string) => Promise<ImportSummary>;
+  /** WSDL → a collection with one request per SOAP operation. */
+  importWsdl: (texts: string[], urlHint?: string) => Promise<ImportSummary>;
 
   // Environments.
   refreshEnvs: () => Promise<void>;
@@ -2533,6 +2536,25 @@ export const useStore = create<State>((set, get) => {
       );
     }
     return { collections, requests, environments, globals };
+  },
+
+  importWsdl: async (texts, urlHint) => {
+    let collections = 0;
+    let requests = 0;
+    const errors: string[] = [];
+    for (const text of texts) {
+      try {
+        const { collection, requestCount } = parseWsdlCollection(text, urlHint);
+        await api.saveCollection(collection);
+        collections++;
+        requests += requestCount;
+      } catch (e) {
+        errors.push(e instanceof Error ? e.message : String(e));
+      }
+    }
+    await get().refreshCollections();
+    if (collections === 0) throw new Error(errors[0] ?? "No WSDL found in the input.");
+    return { collections, requests, environments: 0 };
   },
 
   importOpenApi: async (texts, urlHint) => {

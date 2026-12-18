@@ -51,6 +51,8 @@ export interface WsdlOperation {
 
 export interface WsdlParseResult {
   operations: WsdlOperation[];
+  /** The service (or definitions) name, for naming an imported collection. */
+  serviceName?: string;
   error?: string;
 }
 
@@ -268,7 +270,9 @@ export function parseWsdl(xml: string): WsdlParseResult {
     seen.add(k);
     return true;
   });
-  return { operations: unique };
+  const service = doc.getElementsByTagNameNS(WSDL_NS, "service")[0];
+  const serviceName = service?.getAttribute("name") || root.getAttribute("name") || undefined;
+  return { operations: unique, serviceName };
 }
 
 // --- SOAP Fault detection --------------------------------------------------

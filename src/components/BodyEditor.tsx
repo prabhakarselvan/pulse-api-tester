@@ -6,6 +6,7 @@ import { RAW_MODES, type Body, type BodyMode, type MultipartField } from "../lib
 import { emptyMultipart } from "../lib/samples";
 import { beautifyJson, beautifyXml, type BodyLang } from "../lib/format";
 import { fetchWsdl } from "../lib/api";
+import { wsdlToCollection } from "../lib/wsdlImport";
 import { sampleFilePath } from "../lib/platform";
 import {
   emptyEnvelope,
@@ -359,6 +360,25 @@ function WsdlImport({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ops, setOps] = useState<WsdlOperation[] | null>(null);
+  const [service, setService] = useState("");
+  const [added, setAdded] = useState<string | null>(null);
+  const upsertCollection = useStore((s) => s.upsertCollection);
+  const addAll = async () => {
+    if (!ops) return;
+    let host = "";
+    try {
+      host = tab === "url" ? new URL(url.trim()).host : "";
+    } catch {
+      /* not a URL */
+    }
+    const name = service || host || "SOAP service";
+    try {
+      await upsertCollection(wsdlToCollection(ops, name));
+      setAdded(`Added “${name}” with ${ops.length} request${ops.length === 1 ? "" : "s"} to Collections.`);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const load = async () => {
     setLoading(true);
@@ -368,7 +388,11 @@ function WsdlImport({
       const xml = tab === "url" ? await fetchWsdl(url.trim()) : text;
       const result = parseWsdl(xml);
       if (result.error) setError(result.error);
-      else setOps(result.operations);
+      else {
+        setOps(result.operations);
+        setService(result.serviceName ?? "");
+        setAdded(null);
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -439,9 +463,15 @@ function WsdlImport({
 
         {ops && (
           <div className="min-h-0 flex-1 overflow-auto border-t border-slate-200 dark:border-white/[0.08]">
-            <div className="px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              {ops.length} operation{ops.length === 1 ? "" : "s"}
+            <div className="flex items-center gap-2 px-4 py-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                {ops.length} operation{ops.length === 1 ? "" : "s"} — pick one for this request
+              </span>
+              <button onClick={() => void addAll()} className="ml-auto text-[11px] font-medium text-indigo-500 hover:underline">
+                Add all to a new collection
+              </button>
             </div>
+            {added && <div className="px-4 pb-2 text-[11px] text-emerald-600 dark:text-emerald-400">{added}</div>}
             {ops.map((op, i) => (
               <button
                 key={`${op.name}-${i}`}
